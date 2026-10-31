@@ -1,0 +1,188 @@
+<Window x:Class="Suryacast.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Suryacast 4K - Commercial Ultra-Fast Screen Mirroring"
+        Height="780" Width="1200"
+        MinHeight="600" MinWidth="900"
+        WindowStartupLocation="CenterScreen"
+        Background="#0F1117" Foreground="#E1E7EF">
+
+    <Window.Resources>
+        <Style TargetType="Button" x:Key="ActionButton">
+            <Setter Property="Background" Value="#2563EB"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="Padding" Value="16,8"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#1D4ED8"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style TargetType="Button" x:Key="StopButton" BasedOn="{StaticResource ActionButton}">
+            <Setter Property="Background" Value="#DC2626"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#B91C1C"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style TargetType="Border" x:Key="StatCard">
+            <Setter Property="Background" Value="#1A1E29"/>
+            <Setter Property="BorderBrush" Value="#2D3748"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="Padding" Value="16,12"/>
+            <Setter Property="Margin" Value="4,0"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <!-- Header Bar -->
+            <RowDefinition Height="Auto"/>
+            <!-- Main Content (Video Viewport & Side Panel) -->
+            <RowDefinition Height="*"/>
+            <!-- Bottom Status Bar -->
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Top Header & Stats -->
+        <Border Grid.Row="0" Background="#161A23" BorderBrush="#262C3A" BorderThickness="0,0,0,1" Padding="20,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="⚡ SURYACAST 4K" FontSize="20" FontWeight="Bold" Foreground="#38BDF8" VerticalAlignment="Center"/>
+                    <Border Background="#064E3B" CornerRadius="12" Padding="8,2" Margin="12,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="TxtBadge" Text="PRO EDITION" FontSize="11" FontWeight="Bold" Foreground="#34D399"/>
+                    </Border>
+                </StackPanel>
+
+                <!-- Metric Cards in Header -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center">
+                    <Border Style="{StaticResource StatCard}">
+                        <StackPanel>
+                            <TextBlock Text="FPS" FontSize="11" Foreground="#94A3B8"/>
+                            <TextBlock x:Name="TxtFps" Text="0.0" FontSize="18" FontWeight="Bold" Foreground="#38BDF8"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource StatCard}">
+                        <StackPanel>
+                            <TextBlock Text="BITRATE" FontSize="11" Foreground="#94A3B8"/>
+                            <TextBlock x:Name="TxtBitrate" Text="0.0 Mbps" FontSize="18" FontWeight="Bold" Foreground="#4ADE80"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource StatCard}">
+                        <StackPanel>
+                            <TextBlock Text="LATENCY" FontSize="11" Foreground="#94A3B8"/>
+                            <TextBlock x:Name="TxtLatency" Text="-- ms" FontSize="18" FontWeight="Bold" Foreground="#FACC15"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource StatCard}">
+                        <StackPanel>
+                            <TextBlock Text="RESOLUTION" FontSize="11" Foreground="#94A3B8"/>
+                            <TextBlock x:Name="TxtResolution" Text="-- x --" FontSize="18" FontWeight="Bold" Foreground="#F43F5E"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Listen Control Button -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnToggleServer" Content="Start Listening" Style="{StaticResource ActionButton}" Click="BtnToggleServer_Click"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main Body Grid -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="320"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Video Rendering Viewport Area -->
+            <Border Grid.Column="0" Background="#000000" Margin="12" CornerRadius="8" BorderBrush="#262C3A" BorderThickness="1" ClipToBounds="True">
+                <Grid x:Name="ViewportGrid" MouseDown="ViewportGrid_MouseDown" MouseMove="ViewportGrid_MouseMove" MouseUp="ViewportGrid_MouseUp">
+                    <!-- Placeholder when not streaming -->
+                    <StackPanel x:Name="PlaceholderPanel" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock Text="📺" FontSize="48" HorizontalAlignment="Center"/>
+                        <TextBlock Text="Ready for Connection" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,8,0,4" Foreground="#94A3B8"/>
+                        <TextBlock Text="Click 'Start Listening' then open Suryacast Companion on your Android device." FontSize="13" Foreground="#64748B" HorizontalAlignment="Center"/>
+                    </StackPanel>
+
+                    <!-- Video Image Canvas -->
+                    <Image x:Name="ImgVideoFrame" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Grid>
+            </Border>
+
+            <!-- Right Settings & Preset Panel -->
+            <Border Grid.Column="1" Background="#161A23" BorderBrush="#262C3A" BorderThickness="1,0,0,0" Padding="16">
+                <StackPanel>
+                    <TextBlock Text="Streaming Quality Preset" FontSize="15" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,0,12"/>
+
+                    <ComboBox x:Name="CmbPreset" SelectedIndex="3" Height="36" Margin="0,0,0,12" Background="#1E293B" Foreground="#000000" FontSize="13">
+                        <ComboBoxItem Content="1080p @ 60 FPS (H.264 Balanced)"/>
+                        <ComboBoxItem Content="1440p @ 60 FPS (H.264 / HEVC)"/>
+                        <ComboBoxItem Content="4K UHD @ 60 FPS (HEVC High Bitrate)"/>
+                        <ComboBoxItem Content="4K UHD @ 120 FPS (HEVC Ultra Gaming)"/>
+                    </ComboBox>
+
+                    <Button x:Name="BtnApplyPreset" Content="Apply Preset to Phone" Style="{StaticResource ActionButton}" Height="36" Margin="0,0,0,24" Click="BtnApplyPreset_Click"/>
+
+                    <Separator Background="#262C3A" Margin="0,0,0,20"/>
+
+                    <TextBlock Text="Connection &amp; Network" FontSize="15" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,0,12"/>
+                    
+                    <TextBlock Text="Listen Port:" FontSize="12" Foreground="#94A3B8"/>
+                    <TextBox x:Name="TxtPort" Text="8888" Height="32" Margin="0,4,0,16" Background="#1E293B" Foreground="#FFFFFF" BorderBrush="#334155" Padding="6,4"/>
+
+                    <CheckBox x:Name="ChkEnableAudio" Content="Receive Audio Stream (PCM 48kHz)" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,12"/>
+                    <CheckBox x:Name="ChkEnableTouch" Content="Forward PC Mouse / Touch to Phone" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,24"/>
+
+                    <Border Background="#0F172A" CornerRadius="6" Padding="12" BorderBrush="#1E293B" BorderThickness="1">
+                        <StackPanel>
+                            <TextBlock Text="Zero-Config Auto Discovery" FontWeight="Bold" FontSize="12" Foreground="#38BDF8"/>
+                            <TextBlock Text="Both USB debugging and Wi-Fi local subnet scanning are enabled automatically. No manual 'adb reverse' commands required." FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <!-- Bottom Status Bar -->
+        <Border Grid.Row="2" Background="#12151E" BorderBrush="#262C3A" BorderThickness="0,1,0,0" Padding="16,8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#EF4444" Margin="0,0,8,0"/>
+                    <TextBlock x:Name="TxtStatus" Text="Server Stopped" FontSize="12" Foreground="#94A3B8"/>
+                </StackPanel>
+
+                <TextBlock Grid.Column="1" Text="Suryacast 4K v1.0.0" FontSize="12" Foreground="#64748B"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
