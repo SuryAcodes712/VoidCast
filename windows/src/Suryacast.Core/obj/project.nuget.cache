@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "dgSpecHash": "lCYJzvJ8tjM=",
+  "success": true,
+  "projectFilePath": "X:\\Downloads\\Suryacast4K_Documentation_and_Antigravity_Prompts\\windows\\src\\Suryacast.Core\\Suryacast.Core.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\Surya\\.nuget\\packages\\microsoft.netcore.app.ref\\8.0.33\\microsoft.netcore.app.ref.8.0.33.nupkg.sha512",
+    "C:\\Users\\Surya\\.nuget\\packages\\microsoft.windowsdesktop.app.ref\\8.0.33\\microsoft.windowsdesktop.app.ref.8.0.33.nupkg.sha512",
+    "C:\\Users\\Surya\\.nuget\\packages\\microsoft.aspnetcore.app.ref\\8.0.33\\microsoft.aspnetcore.app.ref.8.0.33.nupkg.sha512"
+  ],
+  "logs": []
+}

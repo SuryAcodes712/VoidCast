@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Suryacast.Core/Suryacast.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Suryacast.Core.Tests/Suryacast.Core.Tests.csproj" />
+  </Folder>
+</Solution>

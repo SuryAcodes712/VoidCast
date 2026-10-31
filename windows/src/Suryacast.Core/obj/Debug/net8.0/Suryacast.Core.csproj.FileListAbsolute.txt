@@ -1,0 +1,11 @@
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\bin\Debug\net8.0\Suryacast.Core.deps.json
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\bin\Debug\net8.0\Suryacast.Core.dll
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\bin\Debug\net8.0\Suryacast.Core.pdb
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\Suryacast.Core.GeneratedMSBuildEditorConfig.editorconfig
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\Suryacast.Core.AssemblyInfoInputs.cache
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\Suryacast.Core.AssemblyInfo.cs
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\Suryacast.Core.csproj.CoreCompileInputs.cache
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\Suryacast.Core.dll
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\refint\Suryacast.Core.dll
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\Suryacast.Core.pdb
+X:\Downloads\Suryacast4K_Documentation_and_Antigravity_Prompts\windows\src\Suryacast.Core\obj\Debug\net8.0\ref\Suryacast.Core.dll
