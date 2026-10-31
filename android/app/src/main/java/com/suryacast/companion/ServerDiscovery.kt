@@ -73,33 +73,39 @@ class ServerDiscovery {
 
     suspend fun discoverServer(
         context: Context?,
-        onProgress: (String) -> Unit
+        onProgress: suspend (String) -> Unit
     ): ConnectionTarget? = withContext(Dispatchers.IO) {
+        suspend fun report(msg: String) {
+            withContext(Dispatchers.Main) {
+                try { onProgress(msg) } catch (_: Exception) {}
+            }
+        }
+
         // Step 1: Probe USB localhost first (fastest)
-        onProgress("Checking USB connection (127.0.0.1:$DEFAULT_PORT)...")
+        report("Checking USB connection (127.0.0.1:$DEFAULT_PORT)...")
         if (probePort("127.0.0.1", DEFAULT_PORT, USB_PROBE_TIMEOUT_MS)) {
-            onProgress("Found Windows PC via USB!")
+            report("Found Windows PC via USB!")
             return@withContext getUsbLocalhostTarget()
         }
 
         // Step 2: Wi-Fi Subnet Scanning
-        onProgress("Scanning local Wi-Fi network for Windows PC...")
+        report("Scanning local Wi-Fi network for Windows PC...")
         val localIp = getLocalWifiIpAddress(context)
         if (localIp != null) {
             val candidates = generateCandidateIPs(localIp)
             for ((index, candidate) in candidates.withIndex()) {
                 if (index < 12 || index % 20 == 0) {
-                    onProgress("Scanning: $candidate:$DEFAULT_PORT...")
+                    report("Scanning: $candidate:$DEFAULT_PORT...")
                 }
 
                 if (probePort(candidate, DEFAULT_PORT, WIFI_PROBE_TIMEOUT_MS)) {
-                    onProgress("Found Windows PC via Wi-Fi: $candidate")
+                    report("Found Windows PC via Wi-Fi: $candidate")
                     return@withContext ConnectionTarget(candidate, DEFAULT_PORT, ConnectionType.WIFI)
                 }
             }
         }
 
-        onProgress("Windows PC not found. Ensure Suryacast receiver is running and port $DEFAULT_PORT is open.")
+        report("Windows PC not found. Ensure Suryacast receiver is running and port $DEFAULT_PORT is open.")
         return@withContext null
     }
 

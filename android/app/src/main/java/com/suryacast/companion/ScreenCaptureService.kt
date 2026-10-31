@@ -158,10 +158,14 @@ class ScreenCaptureService : Service() {
                 // Start Video Streaming
                 encoder.startStreaming(outputStream)
 
-                // Start Audio Capture
-                val audio = AudioCaptureEngine()
-                audio.startCapture(projection, outputStream)
-                audioEngine = audio
+                // Start Audio Capture safely
+                try {
+                    val audio = AudioCaptureEngine()
+                    audio.startCapture(projection, outputStream)
+                    audioEngine = audio
+                } catch (e: Throwable) {
+                    // Audio playback capture not supported or permitted; continue video stream
+                }
 
                 // Start Control Listening Loop
                 controlThread = Thread {

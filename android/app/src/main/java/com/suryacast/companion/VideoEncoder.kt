@@ -26,19 +26,38 @@ class VideoEncoder(
 
     fun prepare(): Surface {
         val mime = if (useHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val codec = MediaCodec.createEncoderByType(mime)
+        val codec = try {
+            MediaCodec.createEncoderByType(mime)
+        } catch (e: Exception) {
+            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        }
 
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+        val alignedWidth = (width / 16) * 16
+        val alignedHeight = (height / 16) * 16
+
+        val format = MediaFormat.createVideoFormat(mime, alignedWidth, alignedHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1) // Keyframe every 1 second
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            setInteger(MediaFormat.KEY_LATENCY, 0) // Real-time low latency
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // Highest priority
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            try { setInteger(MediaFormat.KEY_LATENCY, 0) } catch (_: Exception) {}
+            try { setInteger(MediaFormat.KEY_PRIORITY, 0) } catch (_: Exception) {}
         }
 
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        try {
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (e: Exception) {
+            // Fallback standard configuration
+            val fallbackFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, alignedWidth, alignedHeight).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            codec.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
+
         inputSurface = codec.createInputSurface()
         mediaCodec = codec
         return inputSurface!!
@@ -70,17 +89,19 @@ class VideoEncoder(
                         val payload = ByteArray(bufferInfo.size)
                         encodedBuffer.get(payload)
 
-                        try {
-                            synchronized(stream) {
-                                Protocol.writeHeader(stream, frameType, payload.size, bufferInfo.presentationTimeUs / 1000)
-                                stream.write(payload)
-                                stream.flush()
+                        val out = outputStream
+                        if (out != null) {
+                            try {
+                                synchronized(out) {
+                                    Protocol.writeHeader(out, frameType, payload.size, bufferInfo.presentationTimeUs / 1000)
+                                    out.write(payload)
+                                    out.flush()
+                                }
+                            } catch (e: Exception) {
+                                break // Socket closed or write error
                             }
-                        } catch (e: Exception) {
-                            break
                         }
                     }
-
                     try {
                         codec.releaseOutputBuffer(outIndex, false)
                     } catch (e: Exception) {
@@ -88,10 +109,7 @@ class VideoEncoder(
                     }
                 }
             }
-        }, "Suryacast-VideoEncoder").apply {
-            priority = Thread.MAX_PRIORITY
-            start()
-        }
+        }, "VideoEncoderThread").apply { start() }
     }
 
     fun stop() {
@@ -106,7 +124,6 @@ class VideoEncoder(
             mediaCodec?.release()
         } catch (ignored: Exception) {}
 
-        inputSurface?.release()
         mediaCodec = null
         inputSurface = null
         outputStream = null
