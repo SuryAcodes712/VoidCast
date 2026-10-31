@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Suryacast Companion</string>
+    <string name="title_suryacast">⚡ SURYACAST 4K</string>
+    <string name="find_pc">Find Windows PC</string>
+    <string name="start_capture">Start Screen Cast</string>
+    <string name="stop_capture">Stop Screen Cast</string>
+    <string name="status_ready">Ready to connect (USB or Wi-Fi)</string>
+    <string name="searching">Searching for Windows PC...</string>
+    <string name="channel_name">Suryacast Mirroring</string>
+    <string name="channel_desc">Active screen and audio streaming service</string>
+</resources>
