@@ -15,8 +15,13 @@ namespace Suryacast.App
     {
         private TcpReceiverServer? _server;
         private readonly DispatcherTimer _metricsTimer;
+        private readonly DispatcherTimer _noticeTimer;
         private ConfigInfo _currentConfig = new ConfigInfo();
         private readonly AdbService _adbService = new AdbService();
+
+        private bool _isObsCleanMode = false;
+        private WindowStyle _previousStyle = WindowStyle.SingleBorderWindow;
+        private WindowState _previousState = WindowState.Normal;
 
         public MainWindow()
         {
@@ -28,6 +33,113 @@ namespace Suryacast.App
             };
             _metricsTimer.Tick += MetricsTimer_Tick;
             _metricsTimer.Start();
+
+            _noticeTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromSeconds(2.5)
+            };
+            _noticeTimer.Tick += (s, e) =>
+            {
+                CleanModeNotice.Visibility = Visibility.Collapsed;
+                _noticeTimer.Stop();
+            };
+        }
+
+        private void BtnObsMode_Click(object sender, RoutedEventArgs e)
+        {
+            ToggleObsCleanMode();
+        }
+
+        private void Window_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.F11 || e.Key == Key.F10)
+            {
+                ToggleObsCleanMode();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape && _isObsCleanMode)
+            {
+                ToggleObsCleanMode(forceExit: true);
+                e.Handled = true;
+            }
+        }
+
+        public void ToggleObsCleanMode(bool forceExit = false)
+        {
+            if (forceExit)
+            {
+                _isObsCleanMode = false;
+            }
+            else
+            {
+                _isObsCleanMode = !_isObsCleanMode;
+            }
+
+            if (_isObsCleanMode)
+            {
+                // Enter OBS Clean Mode: Hide all panels and chrome so OBS captures 100% video
+                _previousStyle = WindowStyle;
+                _previousState = WindowState;
+
+                HeaderBorder.Visibility = Visibility.Collapsed;
+                SidePanelBorder.Visibility = Visibility.Collapsed;
+                StatusBarBorder.Visibility = Visibility.Collapsed;
+                ColSettingsPanel.Width = new GridLength(0);
+
+                WindowStyle = WindowStyle.None;
+                ResizeMode = ResizeMode.CanResizeWithGrip;
+
+                Title = "Suryacast 4K - OBS Clean Stream";
+                CleanModeNotice.Visibility = Visibility.Visible;
+                _noticeTimer.Stop();
+                _noticeTimer.Start();
+            }
+            else
+            {
+                // Restore full controls and panels
+                _noticeTimer.Stop();
+                CleanModeNotice.Visibility = Visibility.Collapsed;
+
+                HeaderBorder.Visibility = Visibility.Visible;
+                SidePanelBorder.Visibility = Visibility.Visible;
+                StatusBarBorder.Visibility = Visibility.Visible;
+                ColSettingsPanel.Width = new GridLength(320);
+
+                WindowStyle = WindowStyle.SingleBorderWindow;
+                ResizeMode = ResizeMode.CanResize;
+
+                Title = "Suryacast 4K - Screen Mirroring (OBS Clean Capture)";
+            }
+        }
+
+        private void MenuAlwaysOnTop_Click(object sender, RoutedEventArgs e)
+        {
+            Topmost = MenuAlwaysOnTop.IsChecked;
+            ChkAlwaysOnTop.IsChecked = Topmost;
+        }
+
+        private void ChkAlwaysOnTop_Changed(object sender, RoutedEventArgs e)
+        {
+            Topmost = ChkAlwaysOnTop.IsChecked == true;
+            MenuAlwaysOnTop.IsChecked = Topmost;
+        }
+
+        private void MenuPreset1080_Click(object sender, RoutedEventArgs e)
+        {
+            CmbPreset.SelectedIndex = 0;
+            BtnApplyPreset_Click(sender, e);
+        }
+
+        private void MenuPreset1440_Click(object sender, RoutedEventArgs e)
+        {
+            CmbPreset.SelectedIndex = 1;
+            BtnApplyPreset_Click(sender, e);
+        }
+
+        private void MenuPreset4K120_Click(object sender, RoutedEventArgs e)
+        {
+            CmbPreset.SelectedIndex = 3;
+            BtnApplyPreset_Click(sender, e);
         }
 
         private async void BtnDeployPhone_Click(object sender, RoutedEventArgs e)
@@ -45,7 +157,6 @@ namespace Suryacast.App
                 bool success = await Task.Run(() => _adbService.DeployOrUpdateCompanionAsync(progress));
                 if (success && (_server == null || !_server.IsRunning))
                 {
-                    // Auto-start listening on PC as well so connection is instant!
                     BtnToggleServer_Click(this, new RoutedEventArgs());
                 }
             }
@@ -91,7 +202,7 @@ namespace Suryacast.App
             BtnToggleServer.Content = "Stop Listening";
             BtnToggleServer.Style = (Style)FindResource("StopButton");
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFA, 0xCC, 0x15));
-            TxtStatus.Text = $"Listening on port {port} (Ready for USB / Wi-Fi Android connection)...";
+            TxtStatus.Text = $"Listening on port {port} (Ready for USB / Wi-Fi connection)...";
         }
 
         private void Server_OnClientConnected(System.Net.Sockets.TcpClient client)
@@ -100,7 +211,7 @@ namespace Suryacast.App
             {
                 StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
                 string clientIp = client.Client.RemoteEndPoint?.ToString() ?? "Unknown";
-                TxtStatus.Text = $"Connected to Android Device ({clientIp})";
+                TxtStatus.Text = $"Connected to Phone ({clientIp})";
                 PlaceholderPanel.Visibility = Visibility.Collapsed;
             });
         }
@@ -110,7 +221,7 @@ namespace Suryacast.App
             Dispatcher.Invoke(() =>
             {
                 StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFA, 0xCC, 0x15));
-                TxtStatus.Text = "Android device disconnected. Waiting for reconnection...";
+                TxtStatus.Text = "Phone disconnected. Waiting for reconnection...";
                 PlaceholderPanel.Visibility = Visibility.Visible;
                 TxtResolution.Text = "-- x --";
             });
@@ -208,12 +319,18 @@ namespace Suryacast.App
             bool sent = _server.SendConfigRequest(width, height, fps, codec);
             if (sent)
             {
-                TxtStatus.Text = $"Applied Preset: {width}x{height} @ {fps}fps to Android Companion";
+                TxtStatus.Text = $"Applied Preset: {width}x{height} @ {fps}fps to Phone";
             }
         }
 
         private void ViewportGrid_MouseDown(object sender, MouseButtonEventArgs e)
         {
+            if (e.ClickCount == 2)
+            {
+                ToggleObsCleanMode();
+                return;
+            }
+
             ForwardTouch(TouchEvent.ACTION_DOWN, e);
         }
 
@@ -248,6 +365,7 @@ namespace Suryacast.App
         protected override void OnClosed(EventArgs e)
         {
             _metricsTimer.Stop();
+            _noticeTimer.Stop();
             _server?.Stop();
             base.OnClosed(e);
         }
