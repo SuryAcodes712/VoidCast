@@ -43,33 +43,94 @@ echo [*] Using ADB: "%ADB%"
 echo [*] Using APK: "%APK%"
 echo.
 
-:: 3. Check for connected device
-echo [*] Checking for connected Android devices via USB...
+:: 3. Check for connected device with smart auto-retry
+echo [*] Scanning for connected Android phone...
 "%ADB%" start-server >nul 2>&1
 
-set SERIAL=
+set "ATTEMPTS=0"
+:DETECT_LOOP
+set "SERIAL="
+set "UNAUTH="
+
 for /f "tokens=1,2" %%A in ('"%ADB%" devices') do (
     if "%%B"=="device" (
         set "SERIAL=%%A"
     )
+    if "%%B"=="unauthorized" (
+        set "UNAUTH=%%A"
+    )
+)
+
+if defined SERIAL goto DEVICE_FOUND
+
+if defined UNAUTH (
+    echo.
+    echo ======================================================================
+    echo   [!] Phone detected (!UNAUTH!), but UNAPPROVED!
+    echo ======================================================================
+    echo     1. Unlock your phone screen right now.
+    echo     2. Look for the prompt: 'Allow USB debugging?'
+    echo     3. Check the box '[x] Always allow from this computer'
+    echo     4. Tap 'Allow' or 'OK'.
+    echo ======================================================================
+    echo [*] Waiting for you to tap Allow on your phone...
+    timeout /t 3 >nul
+    set /a ATTEMPTS+=1
+    if !ATTEMPTS! lss 20 goto DETECT_LOOP
+    pause
+    exit /b 1
+)
+
+:: Check if phone is connected in Charging Only mode
+reg query "HKLM\SYSTEM\CurrentControlSet\Enum\USB" /s /f "VID_2717" >nul 2>&1
+if !ERRORLEVEL! equ 0 (
+    echo.
+    echo ======================================================================
+    echo   [!] POCO / Xiaomi Phone is connected, but in CHARGING ONLY mode!
+    echo ======================================================================
+    echo     Xiaomi phones disable USB Debugging when in 'Charging only'.
+    echo.
+    echo     PLEASE DO THIS ON YOUR PHONE SCREEN RIGHT NOW:
+    echo       1. Swipe down the notification drawer from the top of your phone.
+    echo       2. Tap the notification: 'Charging this device via USB'.
+    echo       3. Select: 'File Transfer' (or MTP).
+    echo       4. Check '[x] Always allow from this computer' and tap 'Allow'.
+    echo ======================================================================
+    echo [*] Waiting for you to switch to File Transfer... (auto-detecting)
+    timeout /t 3 >nul
+    set /a ATTEMPTS+=1
+    if !ATTEMPTS! lss 30 goto DETECT_LOOP
 )
 
 if not defined SERIAL (
+    echo.
     echo [!] No Android phone detected in USB debugging mode.
-    echo     Please make sure:
-    echo       1. Phone is plugged in via USB cable.
-    echo       2. USB Debugging is turned ON in Developer Options.
-    echo       3. You approved the 'Allow USB debugging' prompt on your phone screen.
+    echo.
+    echo     Troubleshooting:
+    echo       1. Ensure USB cable is plugged in firmly.
+    echo       2. In Developer Options: 'USB debugging' must be ON.
+    echo       3. On phone notification shade: change USB mode to 'File Transfer'.
+    echo.
+    echo     ------------------------------------------------------------------
+    echo     [TIP] NO USB CABLE? INSTALL OVER WI-FI DIRECTLY:
+    echo     Open Chrome on your phone and go to:
+    echo     http://192.168.1.8:8889
+    echo     Tap 'Download Companion APK' and install!
+    echo     ------------------------------------------------------------------
     echo.
     pause
     exit /b 1
 )
 
-echo [*] Connected Phone Detected: %SERIAL%
+:DEVICE_FOUND
+echo.
+echo ======================================================================
+echo   [OK] Connected Phone Ready: %SERIAL%
+echo ======================================================================
 echo.
 
 :: 4. Check if app is already installed
-echo [*] Checking installation status on phone...
+echo [*] Checking companion app status on phone...
 set "PACKAGE=com.suryacast.companion"
 set "INSTALLED=0"
 
@@ -95,7 +156,7 @@ if "!INSTALLED!"=="0" (
     set "NEED_INSTALL=1"
 ) else (
     if not "!CURRENT_APK_TIME!"=="!PREV_APK_TIME!" (
-        echo [*] New APK version detected (Code or build was updated).
+        echo [*] New build detected (code changed). Updating without uninstalling...
         set "NEED_INSTALL=1"
     ) else (
         echo [OK] App is already installed and up to date! Skipping re-installation.
@@ -103,14 +164,14 @@ if "!INSTALLED!"=="0" (
 )
 
 if "!NEED_INSTALL!"=="1" (
-    echo [*] Installing / Updating companion app (keeping existing settings)...
+    echo [*] Installing / Updating companion app (flags: -r -d -g)...
     "%ADB%" -s %SERIAL% install -r -d -g "%APK%"
     if !ERRORLEVEL! equ 0 (
         echo [SUCCESS] Companion installed/updated successfully!
         echo !CURRENT_APK_TIME!>"%MARKER%"
     ) else (
-        echo [!] Notice: Standard install reported an issue.
-        echo     If on Xiaomi/POCO: Make sure 'Install via USB' is enabled in Developer Options.
+        echo [!] Notice: If installation was blocked on Xiaomi/POCO:
+        echo     Go to Settings -> Developer Options -> Turn ON 'Install via USB'.
     )
 )
 
@@ -129,7 +190,7 @@ echo [*] Launching Suryacast Companion on phone...
 
 echo.
 echo ======================================================================
-echo   [READY] Phone setup complete! You can now start streaming.
+echo   [READY] Phone setup complete! Streaming is active.
 echo ======================================================================
 echo.
 pause

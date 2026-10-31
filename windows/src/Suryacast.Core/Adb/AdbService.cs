@@ -1,8 +1,10 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace Suryacast.Core.Adb
 {
@@ -118,6 +120,49 @@ namespace Suryacast.Core.Adb
             return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
         }
 
+        /// <summary>
+        /// Inspects Windows PnP registry to diagnose if an Android device is plugged in but in 'Charging only' mode.
+        /// </summary>
+        public static string? DiagnoseWindowsUsbState()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                return null;
+
+            try
+            {
+                using var usbKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB");
+                if (usbKey == null) return null;
+
+                foreach (string subName in usbKey.GetSubKeyNames())
+                {
+                    // Check known Android vendor IDs: 2717 = Xiaomi/POCO, 04E8 = Samsung, 18D1 = Google, 2A70 = OnePlus, etc.
+                    if (subName.StartsWith("VID_2717", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (subName.Contains("PID_FF08", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return "POCO / Xiaomi phone connected, but in 'Charging only' mode! On phone: Swipe down notification bar, tap 'Charging this device' and select 'File Transfer'.";
+                        }
+                    }
+                    else if (subName.StartsWith("VID_04E8", StringComparison.OrdinalIgnoreCase) ||
+                             subName.StartsWith("VID_18D1", StringComparison.OrdinalIgnoreCase) ||
+                             subName.StartsWith("VID_2A70", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Check if device has no composite ADB interface
+                        if (subName.Contains("PID_6860", StringComparison.OrdinalIgnoreCase) || subName.Contains("PID_4EE1", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return "Android phone connected via USB. Ensure 'File Transfer' is selected and 'USB Debugging' is enabled.";
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Registry read failure fallback
+            }
+
+            return null;
+        }
+
         public async Task<bool> DeployOrUpdateCompanionAsync(IProgress<string>? progress = null)
         {
             string? adb = FindAdbPath();
@@ -134,7 +179,23 @@ namespace Suryacast.Core.Adb
             AdbDeviceInfo? readyDevice = devices.Find(d => d.IsReady);
             if (readyDevice == null)
             {
-                progress?.Report("No Android device detected in USB debugging mode.");
+                // Check if any device is unauthorized
+                var unauthorized = devices.Find(d => string.Equals(d.State, "unauthorized", StringComparison.OrdinalIgnoreCase));
+                if (unauthorized != null)
+                {
+                    progress?.Report($"Phone detected ({unauthorized.Serial}), but Unauthorized. Please unlock phone and tap 'Allow USB debugging'.");
+                    return false;
+                }
+
+                // Check Windows USB PnP state for 'Charging only' mode
+                string? pnpDiag = DiagnoseWindowsUsbState();
+                if (!string.IsNullOrEmpty(pnpDiag))
+                {
+                    progress?.Report(pnpDiag);
+                    return false;
+                }
+
+                progress?.Report("No Android phone detected. Plug in USB cable & enable 'USB debugging'.");
                 return false;
             }
 

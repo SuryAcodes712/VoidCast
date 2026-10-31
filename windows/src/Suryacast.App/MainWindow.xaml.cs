@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
@@ -14,6 +15,8 @@ namespace Suryacast.App
     public partial class MainWindow : Window
     {
         private TcpReceiverServer? _server;
+        private ApkHttpServer? _apkHttpServer;
+        private readonly CancellationTokenSource _windowCts = new CancellationTokenSource();
         private readonly DispatcherTimer _metricsTimer;
         private readonly DispatcherTimer _noticeTimer;
         private ConfigInfo _currentConfig = new ConfigInfo();
@@ -43,6 +46,94 @@ namespace Suryacast.App
                 CleanModeNotice.Visibility = Visibility.Collapsed;
                 _noticeTimer.Stop();
             };
+        }
+
+        private async void Window_Loaded(object sender, RoutedEventArgs e)
+        {
+            // 1. Auto-start TCP Receiver server on port 8888
+            if (_server == null || !_server.IsRunning)
+            {
+                BtnToggleServer_Click(this, new RoutedEventArgs());
+            }
+
+            // 2. Auto-start Wi-Fi APK download server on port 8889
+            try
+            {
+                _apkHttpServer = new ApkHttpServer(8889);
+                _apkHttpServer.Start();
+                string downloadUrl = _apkHttpServer.GetDownloadUrl();
+                TxtWifiUrl.Text = downloadUrl;
+            }
+            catch {}
+
+            // 3. Start background auto-installer loop (polls until phone connected)
+            _ = Task.Run(() => AutoDeployLoopAsync(_windowCts.Token));
+        }
+
+        private async Task AutoDeployLoopAsync(CancellationToken ct)
+        {
+            // Small pause for UI layout
+            await Task.Delay(1000, ct).ConfigureAwait(false);
+
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    // If phone is connected and streaming, idle and check every 5 seconds
+                    if (_server != null && _server.IsClientConnected)
+                    {
+                        await Task.Delay(5000, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    var progress = new Progress<string>(status =>
+                    {
+                        Dispatcher.Invoke(() =>
+                        {
+                            if (_server == null || !_server.IsClientConnected)
+                            {
+                                TxtStatus.Text = status;
+                            }
+                        });
+                    });
+
+                    bool deployed = await _adbService.DeployOrUpdateCompanionAsync(progress).ConfigureAwait(false);
+                    if (deployed)
+                    {
+                        // Companion app was installed/verified and launched!
+                        // Allow phone 8 seconds to establish TCP connection
+                        await Task.Delay(8000, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // Check again every 3.5 seconds
+                        await Task.Delay(3500, ct).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.Invoke(() =>
+                    {
+                        if (_server == null || !_server.IsClientConnected)
+                            TxtStatus.Text = $"Device Check: {ex.Message}";
+                    });
+                    await Task.Delay(4000, ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        private void TxtWifiUrl_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            try
+            {
+                Clipboard.SetText(TxtWifiUrl.Text);
+                MessageBox.Show($"Copied download URL to clipboard:\n{TxtWifiUrl.Text}\n\nOpen this in Chrome on your phone to download the companion APK directly!", "Suryacast", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch {}
         }
 
         private void BtnObsMode_Click(object sender, RoutedEventArgs e)
@@ -364,6 +455,8 @@ namespace Suryacast.App
 
         protected override void OnClosed(EventArgs e)
         {
+            _windowCts.Cancel();
+            _apkHttpServer?.Dispose();
             _metricsTimer.Stop();
             _noticeTimer.Stop();
             _server?.Stop();
