@@ -1,9 +1,11 @@
 using System;
 using System.Net;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Suryacast.Core.Adb;
 using Suryacast.Core.Protocol;
 using Suryacast.Core.Transport;
 
@@ -14,6 +16,7 @@ namespace Suryacast.App
         private TcpReceiverServer? _server;
         private readonly DispatcherTimer _metricsTimer;
         private ConfigInfo _currentConfig = new ConfigInfo();
+        private readonly AdbService _adbService = new AdbService();
 
         public MainWindow()
         {
@@ -25,6 +28,35 @@ namespace Suryacast.App
             };
             _metricsTimer.Tick += MetricsTimer_Tick;
             _metricsTimer.Start();
+        }
+
+        private async void BtnDeployPhone_Click(object sender, RoutedEventArgs e)
+        {
+            BtnDeployPhone.IsEnabled = false;
+            TxtStatus.Text = "Checking connected phone...";
+
+            var progress = new Progress<string>(status =>
+            {
+                TxtStatus.Text = status;
+            });
+
+            try
+            {
+                bool success = await Task.Run(() => _adbService.DeployOrUpdateCompanionAsync(progress));
+                if (success && (_server == null || !_server.IsRunning))
+                {
+                    // Auto-start listening on PC as well so connection is instant!
+                    BtnToggleServer_Click(this, new RoutedEventArgs());
+                }
+            }
+            catch (Exception ex)
+            {
+                TxtStatus.Text = $"Phone Deployment Error: {ex.Message}";
+            }
+            finally
+            {
+                BtnDeployPhone.IsEnabled = true;
+            }
         }
 
         private async void BtnToggleServer_Click(object sender, RoutedEventArgs e)

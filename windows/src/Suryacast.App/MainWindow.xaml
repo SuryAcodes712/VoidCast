@@ -32,6 +32,15 @@
             </Style.Triggers>
         </Style>
 
+        <Style TargetType="Button" x:Key="SecondaryButton" BasedOn="{StaticResource ActionButton}">
+            <Setter Property="Background" Value="#059669"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#047857"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
         <Style TargetType="Button" x:Key="StopButton" BasedOn="{StaticResource ActionButton}">
             <Setter Property="Background" Value="#DC2626"/>
             <Style.Triggers>
@@ -105,8 +114,9 @@
                     </Border>
                 </StackPanel>
 
-                <!-- Listen Control Button -->
+                <!-- Control Buttons -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnDeployPhone" Content="📱 Install / Connect Phone" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0" Click="BtnDeployPhone_Click"/>
                     <Button x:Name="BtnToggleServer" Content="Start Listening" Style="{StaticResource ActionButton}" Click="BtnToggleServer_Click"/>
                 </StackPanel>
             </Grid>
@@ -116,7 +126,7 @@
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="320"/>
+                <ColumnDefinition Width="330"/>
             </Grid.ColumnDefinitions>
 
             <!-- Video Rendering Viewport Area -->
@@ -126,7 +136,7 @@
                     <StackPanel x:Name="PlaceholderPanel" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <TextBlock Text="📺" FontSize="48" HorizontalAlignment="Center"/>
                         <TextBlock Text="Ready for Connection" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,8,0,4" Foreground="#94A3B8"/>
-                        <TextBlock Text="Click 'Start Listening' then open Suryacast Companion on your Android device." FontSize="13" Foreground="#64748B" HorizontalAlignment="Center"/>
+                        <TextBlock Text="Click 'Install / Connect Phone' for 1-click USB setup, or click 'Start Listening' for Wi-Fi casting." FontSize="13" Foreground="#64748B" HorizontalAlignment="Center"/>
                     </StackPanel>
 
                     <!-- Video Image Canvas -->
@@ -160,8 +170,8 @@
 
                     <Border Background="#0F172A" CornerRadius="6" Padding="12" BorderBrush="#1E293B" BorderThickness="1">
                         <StackPanel>
-                            <TextBlock Text="Zero-Config Auto Discovery" FontWeight="Bold" FontSize="12" Foreground="#38BDF8"/>
-                            <TextBlock Text="Both USB debugging and Wi-Fi local subnet scanning are enabled automatically. No manual 'adb reverse' commands required." FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            <TextBlock Text="Zero-Config Smart Deployment" FontWeight="Bold" FontSize="12" Foreground="#38BDF8"/>
+                            <TextBlock Text="Clicking 'Install / Connect Phone' detects your connected phone over USB. If the app is already installed, it skips re-installation. If you recompile or change the APK, it updates without uninstalling your old app!" FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,4,0,0"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
