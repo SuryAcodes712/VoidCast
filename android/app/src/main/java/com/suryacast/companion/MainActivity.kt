@@ -26,17 +26,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStartCapture: Button
 
     private val discovery = ServerDiscovery()
-    private var activeTarget: ServerDiscovery.ConnectionTarget? = null
+    private var activeTarget: ServerDiscovery.ConnectionTarget? =
+        ServerDiscovery.ConnectionTarget("127.0.0.1", 8888, ServerDiscovery.ConnectionType.USB)
     private var isStreaming = false
 
     private val captureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val target = activeTarget ?: return@registerForActivityResult
+            val target = activeTarget ?: ServerDiscovery.ConnectionTarget("127.0.0.1", 8888, ServerDiscovery.ConnectionType.USB)
             startScreenCaptureService(result.resultCode, result.data!!, target.host, target.port)
         } else {
-            txtStatus.text = "Screen capture permission was denied."
+            txtStatus.text = "Screen capture permission was cancelled or denied."
         }
     }
 
@@ -60,6 +61,16 @@ class MainActivity : AppCompatActivity() {
                 requestScreenCapture()
             }
         }
+
+        // Auto-run discovery on startup
+        startDiscovery()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!isStreaming) {
+            startDiscovery()
+        }
     }
 
     private fun startDiscovery() {
@@ -74,21 +85,21 @@ class MainActivity : AppCompatActivity() {
 
             progressBar.visibility = View.GONE
             btnFindPc.isEnabled = true
+            btnStartCapture.isEnabled = true
 
             if (result != null) {
                 activeTarget = result
                 val method = if (result.type == ServerDiscovery.ConnectionType.USB) "USB" else "Wi-Fi"
-                txtStatus.text = "Found Windows PC via $method (${result.host}:${result.port})!"
-                btnStartCapture.isEnabled = true
+                txtStatus.text = "Connected to Windows PC via $method (${result.host}:${result.port})!"
             } else {
-                txtStatus.text = "Windows PC not found. Ensure Suryacast receiver is running."
-                btnStartCapture.isEnabled = false
+                txtStatus.text = "Ready to Stream! (USB / Wi-Fi listening on port 8888)"
             }
         }
     }
 
     private fun requestScreenCapture() {
         val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        // Shows Android system prompt: "Share a single app" or "Entire screen"
         captureLauncher.launch(projectionManager.createScreenCaptureIntent())
     }
 

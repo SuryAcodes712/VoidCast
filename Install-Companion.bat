@@ -164,8 +164,8 @@ if "!INSTALLED!"=="0" (
 )
 
 if "!NEED_INSTALL!"=="1" (
-    echo [*] Installing / Updating companion app [flags: -r -d -g]...
-    "%ADB%" -s %SERIAL% install -r -d -g "%APK%"
+    echo [*] Installing / Updating companion app [flags: -r -d]...
+    "%ADB%" -s %SERIAL% install -r -d "%APK%"
     if !ERRORLEVEL! equ 0 (
         echo [SUCCESS] Companion installed/updated successfully!
         echo !CURRENT_APK_TIME!>"%MARKER%"

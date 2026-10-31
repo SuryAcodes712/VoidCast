@@ -224,8 +224,8 @@ namespace Suryacast.Core.Adb
                 string action = isInstalled ? "Updating existing companion app" : "Installing companion app";
                 progress?.Report($"{action} (without uninstalling)...");
 
-                // -r: reinstall existing keeping data, -d: allow version downgrade if needed, -g: grant all runtime permissions
-                var (installCode, installOut, installErr) = await RunAdbCommandAsync($"-s {serial} install -r -d -g \"{apkPath}\"");
+                // -r: reinstall existing keeping data, -d: allow version downgrade if needed
+                var (installCode, installOut, installErr) = await RunAdbCommandAsync($"-s {serial} install -r -d \"{apkPath}\"");
                 if (installCode == 0 && (installOut.Contains("Success") || !installErr.Contains("Failure")))
                 {
                     progress?.Report("Companion app installed successfully!");

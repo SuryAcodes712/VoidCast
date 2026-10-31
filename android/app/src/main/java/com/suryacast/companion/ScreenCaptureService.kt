@@ -75,7 +75,11 @@ class ScreenCaptureService : Service() {
                 val codec = intent.getByteExtra(EXTRA_CODEC, Protocol.CODEC_H264)
 
                 val notification = buildNotification("Streaming to $host:$port")
-                startForeground(NOTIFICATION_ID, notification)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
 
                 startStreaming(resultCode, dataIntent, host, port, width, height, dpi, fps, codec)
             }
@@ -121,6 +125,13 @@ class ScreenCaptureService : Service() {
                 val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 val projection = projectionManager.getMediaProjection(resultCode, dataIntent)
                 mediaProjection = projection
+
+                // Register callback for Android 14+ compliance
+                projection.registerCallback(object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        stopStreaming()
+                    }
+                }, null)
 
                 // Prepare Video Encoder
                 val encoder = VideoEncoder(

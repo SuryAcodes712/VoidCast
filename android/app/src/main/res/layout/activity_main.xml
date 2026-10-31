@@ -79,7 +79,7 @@
         android:backgroundTint="@color/accent_green"
         android:textColor="@android:color/white"
         android:textSize="16sp"
-        android:enabled="false"
+        android:enabled="true"
         android:layout_marginBottom="24dp" />
 
     <!-- Info Box -->
