@@ -11,12 +11,12 @@ namespace Suryacast.Core.Adb
 {
     public class ApkHttpServer : IDisposable
     {
-        private HttpListener? _listener;
+        private TcpListener? _listener;
         private CancellationTokenSource? _cts;
         private readonly int _port;
         private readonly string? _customApkPath;
 
-        public bool IsRunning => _listener?.IsListening == true;
+        public bool IsRunning { get; private set; }
         public int Port => _port;
 
         public ApkHttpServer(int port = 8889, string? customApkPath = null)
@@ -42,7 +42,6 @@ namespace Suryacast.Core.Adb
                             !IPAddress.IsLoopback(addr.Address))
                         {
                             string ipStr = addr.Address.ToString();
-                            // Prefer standard home subnets: 192.168.x.x or 10.x.x.x
                             if (ipStr.StartsWith("192.168.") || ipStr.StartsWith("10."))
                             {
                                 return ipStr;
@@ -68,89 +67,96 @@ namespace Suryacast.Core.Adb
 
             try
             {
-                _listener = new HttpListener();
-                _listener.Prefixes.Add($"http://*:{_port}/");
-                _listener.Start();
-
                 _cts = new CancellationTokenSource();
-                Task.Run(() => ListenLoopAsync(_cts.Token));
+                _listener = new TcpListener(IPAddress.Any, _port);
+                _listener.Start();
+                IsRunning = true;
+
+                Task.Run(() => AcceptLoopAsync(_cts.Token));
             }
-            catch
+            catch (Exception)
             {
-                // Fallback to localhost if wildcards require admin privileges
-                try
-                {
-                    _listener = new HttpListener();
-                    _listener.Prefixes.Add($"http://localhost:{_port}/");
-                    _listener.Start();
-                    _cts = new CancellationTokenSource();
-                    Task.Run(() => ListenLoopAsync(_cts.Token));
-                }
-                catch {}
+                IsRunning = false;
             }
         }
 
-        private async Task ListenLoopAsync(CancellationToken ct)
+        private async Task AcceptLoopAsync(CancellationToken ct)
         {
-            while (!ct.IsCancellationRequested && _listener != null && _listener.IsListening)
+            while (!ct.IsCancellationRequested && _listener != null)
             {
                 try
                 {
-                    var context = await _listener.GetContextAsync();
-                    _ = ProcessRequestAsync(context);
+                    var client = await _listener.AcceptTcpClientAsync(ct);
+                    _ = Task.Run(() => HandleClientAsync(client));
                 }
-                catch (HttpListenerException)
+                catch (OperationCanceledException)
                 {
                     break;
                 }
-                catch (Exception)
+                catch
                 {
                     if (ct.IsCancellationRequested) break;
                 }
             }
         }
 
-        private async Task ProcessRequestAsync(HttpListenerContext context)
+        private async Task HandleClientAsync(TcpClient client)
         {
-            var req = context.Request;
-            var res = context.Response;
-
-            try
+            using (client)
             {
-                string rawUrl = req.RawUrl ?? "/";
-
-                if (rawUrl.EndsWith(".apk", StringComparison.OrdinalIgnoreCase) || rawUrl.Contains("download", StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    var adbService = new AdbService(customApkPath: _customApkPath);
-                    string? apkPath = adbService.FindApkPath();
+                    client.ReceiveTimeout = 5000;
+                    client.SendTimeout = 15000;
 
-                    if (!string.IsNullOrEmpty(apkPath) && File.Exists(apkPath))
+                    using var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+
+                    string? requestLine = await reader.ReadLineAsync();
+                    if (string.IsNullOrWhiteSpace(requestLine)) return;
+
+                    // Read headers until blank line
+                    string? headerLine;
+                    while (!string.IsNullOrEmpty(headerLine = await reader.ReadLineAsync())) { }
+
+                    string[] parts = requestLine.Split(' ');
+                    string path = parts.Length > 1 ? parts[1] : "/";
+
+                    if (path.EndsWith(".apk", StringComparison.OrdinalIgnoreCase) || path.Contains("download", StringComparison.OrdinalIgnoreCase))
                     {
-                        byte[] apkBytes = await File.ReadAllBytesAsync(apkPath);
-                        res.ContentType = "application/vnd.android.package-archive";
-                        res.AddHeader("Content-Disposition", "attachment; filename=\"SuryacastCompanion.apk\"");
-                        res.ContentLength64 = apkBytes.Length;
-                        await res.OutputStream.WriteAsync(apkBytes, 0, apkBytes.Length);
-                        res.Close();
+                        var adbService = new AdbService(customApkPath: _customApkPath);
+                        string? apkPath = adbService.FindApkPath();
+
+                        if (!string.IsNullOrEmpty(apkPath) && File.Exists(apkPath))
+                        {
+                            byte[] apkBytes = await File.ReadAllBytesAsync(apkPath);
+                            string headers = "HTTP/1.1 200 OK\r\n" +
+                                             "Content-Type: application/vnd.android.package-archive\r\n" +
+                                             "Content-Disposition: attachment; filename=\"SuryacastCompanion.apk\"\r\n" +
+                                             $"Content-Length: {apkBytes.Length}\r\n" +
+                                             "Connection: close\r\n\r\n";
+
+                            byte[] headerBytes = Encoding.UTF8.GetBytes(headers);
+                            await stream.WriteAsync(headerBytes, 0, headerBytes.Length);
+                            await stream.WriteAsync(apkBytes, 0, apkBytes.Length);
+                            await stream.FlushAsync();
+                            return;
+                        }
+
+                        byte[] notFound = Encoding.UTF8.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 17\r\nConnection: close\r\n\r\nAPK File Not Found");
+                        await stream.WriteAsync(notFound, 0, notFound.Length);
                         return;
                     }
 
-                    res.StatusCode = 404;
-                    byte[] err = Encoding.UTF8.GetBytes("APK file not found on PC.");
-                    await res.OutputStream.WriteAsync(err, 0, err.Length);
-                    res.Close();
-                    return;
-                }
-
-                // Serve mobile friendly download web page
-                string html = $@"<!DOCTYPE html>
+                    // Serve HTML landing page
+                    string html = @"<!DOCTYPE html>
 <html lang=""en"">
 <head>
     <meta charset=""UTF-8"">
     <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"">
-    <title>Suryacast 4K Companion Install</title>
+    <title>Suryacast 4K Companion</title>
     <style>
-        body {{
+        body {
             background: #0F172A;
             color: #F8FAFC;
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -160,8 +166,8 @@ namespace Suryacast.Core.Adb
             flex-direction: column;
             align-items: center;
             min-height: 100vh;
-        }}
-        .card {{
+        }
+        .card {
             background: #1E293B;
             border: 1px solid #334155;
             border-radius: 16px;
@@ -170,8 +176,8 @@ namespace Suryacast.Core.Adb
             width: 100%;
             box-shadow: 0 10px 25px rgba(0,0,0,0.5);
             text-align: center;
-        }}
-        .badge {{
+        }
+        .badge {
             display: inline-block;
             background: #064E3B;
             color: #34D399;
@@ -180,19 +186,19 @@ namespace Suryacast.Core.Adb
             padding: 4px 12px;
             border-radius: 999px;
             margin-bottom: 12px;
-        }}
-        h1 {{
+        }
+        h1 {
             font-size: 24px;
             margin: 0 0 8px 0;
             color: #38BDF8;
-        }}
-        p {{
+        }
+        p {
             color: #94A3B8;
             font-size: 14px;
             line-height: 1.5;
             margin: 0 0 20px 0;
-        }}
-        .btn {{
+        }
+        .btn {
             display: block;
             background: #2563EB;
             color: #FFFFFF;
@@ -203,22 +209,22 @@ namespace Suryacast.Core.Adb
             font-weight: bold;
             box-shadow: 0 4px 12px rgba(37,99,235,0.4);
             margin-bottom: 24px;
-        }}
-        .steps {{
+        }
+        .steps {
             text-align: left;
             background: #0F172A;
             border-radius: 10px;
             padding: 16px;
             font-size: 13px;
             color: #CBD5E1;
-        }}
-        .steps ol {{
+        }
+        .steps ol {
             margin: 0;
             padding-left: 20px;
-        }}
-        .steps li {{
+        }
+        .steps li {
             margin-bottom: 8px;
-        }}
+        }
     </style>
 </head>
 <body>
@@ -231,7 +237,7 @@ namespace Suryacast.Core.Adb
             <strong>Easy Setup:</strong>
             <ol>
                 <li>Tap <b>Download Companion APK</b> above.</li>
-                <li>When downloaded, tap <b>Open</b> and <b>Install</b> (if prompted, allow install from Chrome).</li>
+                <li>When downloaded, tap <b>Open</b> and <b>Install</b> (allow install from this source if prompted).</li>
                 <li>Open <b>Suryacast</b> on phone and tap <b>Start 4K Streaming</b>!</li>
             </ol>
         </div>
@@ -239,15 +245,18 @@ namespace Suryacast.Core.Adb
 </body>
 </html>";
 
-                byte[] htmlBytes = Encoding.UTF8.GetBytes(html);
-                res.ContentType = "text/html; charset=utf-8";
-                res.ContentLength64 = htmlBytes.Length;
-                await res.OutputStream.WriteAsync(htmlBytes, 0, htmlBytes.Length);
-                res.Close();
-            }
-            catch
-            {
-                try { res.Close(); } catch {}
+                    byte[] htmlBody = Encoding.UTF8.GetBytes(html);
+                    string htmlResponse = "HTTP/1.1 200 OK\r\n" +
+                                         "Content-Type: text/html; charset=utf-8\r\n" +
+                                         $"Content-Length: {htmlBody.Length}\r\n" +
+                                         "Connection: close\r\n\r\n";
+
+                    byte[] respHeader = Encoding.UTF8.GetBytes(htmlResponse);
+                    await stream.WriteAsync(respHeader, 0, respHeader.Length);
+                    await stream.WriteAsync(htmlBody, 0, htmlBody.Length);
+                    await stream.FlushAsync();
+                }
+                catch {}
             }
         }
 
@@ -257,12 +266,12 @@ namespace Suryacast.Core.Adb
             {
                 _cts?.Cancel();
                 _listener?.Stop();
-                _listener?.Close();
             }
             catch {}
             finally
             {
                 _listener = null;
+                IsRunning = false;
             }
         }
 

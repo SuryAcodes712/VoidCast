@@ -66,7 +66,7 @@ if defined SERIAL goto DEVICE_FOUND
 if defined UNAUTH (
     echo.
     echo ======================================================================
-    echo   [!] Phone detected (!UNAUTH!), but UNAPPROVED!
+    echo   [!] Phone detected [!UNAUTH!], but UNAPPROVED!
     echo ======================================================================
     echo     1. Unlock your phone screen right now.
     echo     2. Look for the prompt: 'Allow USB debugging?'
@@ -74,7 +74,7 @@ if defined UNAUTH (
     echo     4. Tap 'Allow' or 'OK'.
     echo ======================================================================
     echo [*] Waiting for you to tap Allow on your phone...
-    timeout /t 3 >nul
+    ping 127.0.0.1 -n 4 >nul
     set /a ATTEMPTS+=1
     if !ATTEMPTS! lss 20 goto DETECT_LOOP
     pause
@@ -93,11 +93,11 @@ if !ERRORLEVEL! equ 0 (
     echo     PLEASE DO THIS ON YOUR PHONE SCREEN RIGHT NOW:
     echo       1. Swipe down the notification drawer from the top of your phone.
     echo       2. Tap the notification: 'Charging this device via USB'.
-    echo       3. Select: 'File Transfer' (or MTP).
+    echo       3. Select: 'File Transfer' or 'MTP'.
     echo       4. Check '[x] Always allow from this computer' and tap 'Allow'.
     echo ======================================================================
-    echo [*] Waiting for you to switch to File Transfer... (auto-detecting)
-    timeout /t 3 >nul
+    echo [*] Waiting for you to switch to File Transfer... [auto-detecting]
+    ping 127.0.0.1 -n 4 >nul
     set /a ATTEMPTS+=1
     if !ATTEMPTS! lss 30 goto DETECT_LOOP
 )
@@ -156,7 +156,7 @@ if "!INSTALLED!"=="0" (
     set "NEED_INSTALL=1"
 ) else (
     if not "!CURRENT_APK_TIME!"=="!PREV_APK_TIME!" (
-        echo [*] New build detected (code changed). Updating without uninstalling...
+        echo [*] New build detected [code changed]. Updating without uninstalling...
         set "NEED_INSTALL=1"
     ) else (
         echo [OK] App is already installed and up to date! Skipping re-installation.
@@ -164,19 +164,19 @@ if "!INSTALLED!"=="0" (
 )
 
 if "!NEED_INSTALL!"=="1" (
-    echo [*] Installing / Updating companion app (flags: -r -d -g)...
+    echo [*] Installing / Updating companion app [flags: -r -d -g]...
     "%ADB%" -s %SERIAL% install -r -d -g "%APK%"
     if !ERRORLEVEL! equ 0 (
         echo [SUCCESS] Companion installed/updated successfully!
         echo !CURRENT_APK_TIME!>"%MARKER%"
     ) else (
         echo [!] Notice: If installation was blocked on Xiaomi/POCO:
-        echo     Go to Settings -> Developer Options -> Turn ON 'Install via USB'.
+        echo     Go to Settings -^> Developer Options -^> Turn ON 'Install via USB'.
     )
 )
 
 echo.
-echo [*] Setting up zero-latency USB tunnel (port 8888)...
+echo [*] Setting up zero-latency USB tunnel [port 8888]...
 "%ADB%" -s %SERIAL% forward tcp:8888 tcp:8888 >nul 2>&1
 "%ADB%" -s %SERIAL% reverse tcp:8888 tcp:8888 >nul 2>&1
 

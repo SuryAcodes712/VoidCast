@@ -7,27 +7,33 @@ echo           Suryacast 4K - Ultra-Fast Mirroring Launcher
 echo ======================================================================
 echo.
 
-:: 1. Check for EXE
-set "PC_EXE=%~dp0windows\src\Suryacast.App\bin\Debug\net8.0-windows\Suryacast.exe"
-if not exist "%PC_EXE%" (
-    if exist "%~dp0release\Suryacast.exe" set "PC_EXE=%~dp0release\Suryacast.exe"
-    if exist "%~dp0Suryacast.exe" set "PC_EXE=%~dp0Suryacast.exe"
-)
+:: Locate Suryacast.exe
+set "PC_EXE="
+if exist "%~dp0Suryacast.exe" set "PC_EXE=%~dp0Suryacast.exe"
+if not defined PC_EXE if exist "%~dp0release\Suryacast.exe" set "PC_EXE=%~dp0release\Suryacast.exe"
+if not defined PC_EXE if exist "%~dp0windows\src\Suryacast.App\bin\Debug\net8.0-windows\Suryacast.exe" set "PC_EXE=%~dp0windows\src\Suryacast.App\bin\Debug\net8.0-windows\Suryacast.exe"
 
-if not exist "%PC_EXE%" (
+if not defined PC_EXE (
     echo [ERROR] Could not find Suryacast.exe!
-    echo Please run 'dotnet build windows' first.
+    echo Looked in:
+    echo   - %~dp0Suryacast.exe
+    echo   - %~dp0release\Suryacast.exe
+    echo.
     pause
     exit /b 1
 )
 
-:: 2. Auto-run Companion Installer if phone connected
-if exist "%~dp0Install-Companion.bat" (
-    echo [*] Checking for connected phone...
-    call "%~dp0Install-Companion.bat"
-)
+echo [*] Found PC App: "%PC_EXE%"
+echo [*] Launching Suryacast 4K PC Receiver...
+start "" "%PC_EXE%"
 
 echo.
-echo [*] Launching Suryacast 4K Receiver for PC...
-start "" "%PC_EXE%"
+echo ======================================================================
+echo   [OK] Suryacast 4K Receiver window is now opening on your screen!
+echo ======================================================================
+echo.
+echo Note: Suryacast PC app will automatically detect your phone, install
+echo the companion app, and start 4K streaming.
+echo.
+ping 127.0.0.1 -n 3 >nul
 exit /b 0
