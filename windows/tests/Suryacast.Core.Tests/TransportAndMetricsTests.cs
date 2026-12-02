@@ -93,5 +93,198 @@ namespace Suryacast.Core.Tests
 
             server.Stop();
         }
+
+        [Fact]
+        public async Task TcpReceiverServer_AcceptsSeparateAudioControlConnectionAndSendsControl()
+        {
+            var vListener = new TcpListener(IPAddress.Loopback, 0);
+            var aListener = new TcpListener(IPAddress.Loopback, 0);
+            vListener.Start();
+            aListener.Start();
+            int videoPort = ((IPEndPoint)vListener.LocalEndpoint).Port;
+            int audioControlPort = ((IPEndPoint)aListener.LocalEndpoint).Port;
+            vListener.Stop();
+            aListener.Stop();
+
+            var server = new TcpReceiverServer(IPAddress.Loopback, videoPort, audioControlPort);
+            Assert.Equal(audioControlPort, server.AudioControlPort);
+
+            var videoConnectedSource = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var videoDisconnected = false;
+            var audioFrameReceivedSource = new TaskCompletionSource<(FrameHeader Header, byte[] Payload)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            server.OnClientConnected += _ => videoConnectedSource.TrySetResult(true);
+            server.OnClientDisconnected += () => videoDisconnected = true;
+            server.OnFrameReceived += (header, payload) =>
+            {
+                if (header.Type == ProtocolConstants.TYPE_AUDIO_AAC)
+                {
+                    audioFrameReceivedSource.TrySetResult((header, payload));
+                }
+            };
+
+            await server.StartAsync();
+
+            try
+            {
+                using var videoClient = new TcpClient();
+                await videoClient.ConnectAsync(IPAddress.Loopback, videoPort);
+                var connectedTask = await Task.WhenAny(videoConnectedSource.Task, Task.Delay(3000));
+                Assert.Same(videoConnectedSource.Task, connectedTask);
+                Assert.True(server.IsClientConnected);
+
+                using (var audioClient = new TcpClient())
+                {
+                    await audioClient.ConnectAsync(IPAddress.Loopback, audioControlPort);
+                    var deadline = DateTime.UtcNow.AddSeconds(3);
+                    while (!server.IsAudioControlConnected && DateTime.UtcNow < deadline)
+                    {
+                        await Task.Delay(10);
+                    }
+                    Assert.True(server.IsAudioControlConnected);
+
+                    var audioStream = audioClient.GetStream();
+                    byte[] aacPayload = new byte[] { 0x11, 0x22, 0x33, 0x44 };
+                    var aacHeader = new FrameHeader
+                    {
+                        Magic = ProtocolConstants.MAGIC,
+                        Type = ProtocolConstants.TYPE_AUDIO_AAC,
+                        PayloadLength = aacPayload.Length,
+                        PtsTimestamp = 4242
+                    };
+
+                    byte[] headerBuf = new byte[ProtocolConstants.HEADER_SIZE];
+                    ProtocolSerializer.WriteHeader(headerBuf, aacHeader);
+                    await audioStream.WriteAsync(headerBuf, 0, headerBuf.Length);
+                    await audioStream.WriteAsync(aacPayload, 0, aacPayload.Length);
+                    await audioStream.FlushAsync();
+
+                    var audioCompleted = await Task.WhenAny(audioFrameReceivedSource.Task, Task.Delay(3000));
+                    Assert.Same(audioFrameReceivedSource.Task, audioCompleted);
+                    var (receivedHeader, receivedPayload) = await audioFrameReceivedSource.Task;
+                    Assert.Equal(ProtocolConstants.TYPE_AUDIO_AAC, receivedHeader.Type);
+                    Assert.Equal(aacPayload.Length, receivedHeader.PayloadLength);
+                    Assert.Equal(aacPayload, receivedPayload);
+
+                    // Control frames must route to the dedicated audio/control socket first
+                    Assert.True(server.SendKeyframeRequest());
+
+                    var readControlTask = Task.Run(() =>
+                    {
+                        bool ok = ProtocolSerializer.ReadHeader(audioStream, out var ctrlHeader);
+                        return (ok, ctrlHeader);
+                    });
+                    var ctrlCompleted = await Task.WhenAny(readControlTask, Task.Delay(3000));
+                    Assert.Same(readControlTask, ctrlCompleted);
+                    var (ctrlOk, ctrlHeader) = await readControlTask;
+                    Assert.True(ctrlOk);
+                    Assert.Equal(ProtocolConstants.TYPE_KEYFRAME_REQUEST, ctrlHeader.Type);
+                    Assert.Equal(0, ctrlHeader.PayloadLength);
+                    Assert.False(videoClient.GetStream().DataAvailable);
+                }
+
+                // Wait for server to notice audio/control socket disconnect
+                var disconnectDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (server.IsAudioControlConnected && DateTime.UtcNow < disconnectDeadline)
+                {
+                    await Task.Delay(10);
+                }
+                Assert.False(server.IsAudioControlConnected);
+                Assert.True(server.IsClientConnected);
+                Assert.False(videoDisconnected);
+
+                // Fallback: when no dedicated control socket is connected, SendKeyframeRequest writes to video socket
+                Assert.True(server.SendKeyframeRequest());
+                var videoStream = videoClient.GetStream();
+                var readFallbackTask = Task.Run(() =>
+                {
+                    bool ok = ProtocolSerializer.ReadHeader(videoStream, out var fbHeader);
+                    return (ok, fbHeader);
+                });
+                var fbCompleted = await Task.WhenAny(readFallbackTask, Task.Delay(3000));
+                Assert.Same(readFallbackTask, fbCompleted);
+                var (fbOk, fbHeader) = await readFallbackTask;
+                Assert.True(fbOk);
+                Assert.Equal(ProtocolConstants.TYPE_KEYFRAME_REQUEST, fbHeader.Type);
+                Assert.Equal(0, fbHeader.PayloadLength);
+            }
+            finally
+            {
+                server.Stop();
+            }
+        }
+
+        [Fact]
+        public async Task TcpReceiverServer_RejectsOversizedPayloadWithoutCrashing()
+        {
+            var vListener = new TcpListener(IPAddress.Loopback, 0);
+            var aListener = new TcpListener(IPAddress.Loopback, 0);
+            vListener.Start();
+            aListener.Start();
+            int videoPort = ((IPEndPoint)vListener.LocalEndpoint).Port;
+            int audioControlPort = ((IPEndPoint)aListener.LocalEndpoint).Port;
+            vListener.Stop();
+            aListener.Stop();
+
+            var server = new TcpReceiverServer(IPAddress.Loopback, videoPort, audioControlPort);
+            var disconnectedSource = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Exception? serverError = null;
+
+            server.OnClientDisconnected += () => disconnectedSource.TrySetResult(true);
+            server.OnError += ex => serverError = ex;
+
+            await server.StartAsync();
+
+            try
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, videoPort);
+                using var stream = client.GetStream();
+
+                var oversizedHeader = new FrameHeader
+                {
+                    Magic = ProtocolConstants.MAGIC,
+                    Type = ProtocolConstants.TYPE_VIDEO_HEVC,
+                    PayloadLength = 100_000_000,
+                    PtsTimestamp = 12345
+                };
+
+                byte[] headerBuf = new byte[ProtocolConstants.HEADER_SIZE];
+                ProtocolSerializer.WriteHeader(headerBuf, oversizedHeader);
+                await stream.WriteAsync(headerBuf, 0, headerBuf.Length);
+                await stream.FlushAsync();
+
+                var completed = await Task.WhenAny(disconnectedSource.Task, Task.Delay(3000));
+                Assert.Same(disconnectedSource.Task, completed);
+                Assert.Null(serverError);
+                Assert.False(server.IsClientConnected);
+            }
+            finally
+            {
+                server.Stop();
+            }
+        }
+
+        [Fact]
+        public async Task TcpReceiverServer_DefaultsAudioControlPortAndSupportsEphemeralZero()
+        {
+            var defaultServer = new TcpReceiverServer(IPAddress.Loopback);
+            Assert.Equal(ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT, defaultServer.AudioControlPort);
+
+            var customPortServer = new TcpReceiverServer(IPAddress.Loopback, 9000);
+            Assert.Equal(8998, customPortServer.AudioControlPort);
+
+            var zeroServer = new TcpReceiverServer(IPAddress.Loopback, 0, 0);
+            Assert.Equal(0, zeroServer.AudioControlPort);
+            await zeroServer.StartAsync();
+            try
+            {
+                Assert.True(zeroServer.AudioControlPort > 0);
+            }
+            finally
+            {
+                zeroServer.Stop();
+            }
+        }
     }
 }

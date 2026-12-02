@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -14,24 +15,30 @@ namespace Suryacast.Core.Transport
         private readonly IPAddress _ipAddress;
         private readonly int _port;
         private TcpListener? _listener;
+        private TcpListener? _audioControlListener;
         private CancellationTokenSource? _cts;
-        private TcpClient? _currentClient;
-        private NetworkStream? _currentStream;
+        private volatile TcpClient? _currentClient;
+        private volatile NetworkStream? _currentStream;
+        private volatile TcpClient? _audioControlClient;
+        private volatile NetworkStream? _audioControlStream;
         private readonly object _sendLock = new object();
 
+        public int AudioControlPort { get; private set; }
         public StreamMetrics Metrics { get; } = new StreamMetrics();
         public bool IsRunning { get; private set; }
         public bool IsClientConnected => _currentClient?.Connected == true;
+        public bool IsAudioControlConnected => _audioControlClient?.Connected == true;
 
         public event Action<TcpClient>? OnClientConnected;
         public event Action? OnClientDisconnected;
         public event Action<FrameHeader, byte[]>? OnFrameReceived;
         public event Action<Exception>? OnError;
 
-        public TcpReceiverServer(IPAddress ipAddress, int port = ProtocolConstants.DEFAULT_PORT)
+        public TcpReceiverServer(IPAddress ipAddress, int port = ProtocolConstants.DEFAULT_PORT, int? audioControlPort = null)
         {
             _ipAddress = ipAddress;
             _port = port;
+            AudioControlPort = audioControlPort ?? (port > 2 ? port - 2 : 0);
         }
 
         public async Task StartAsync()
@@ -39,19 +46,50 @@ namespace Suryacast.Core.Transport
             if (IsRunning) return;
 
             _cts = new CancellationTokenSource();
-            _listener = new TcpListener(_ipAddress, _port);
+            _listener = StartListener(_ipAddress, _port);
             try
             {
-                _listener.Server.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, true);
-                _listener.ExclusiveAddressUse = false;
+                _audioControlListener = StartListener(_ipAddress, AudioControlPort);
+                AudioControlPort = ((IPEndPoint)_audioControlListener.LocalEndpoint).Port;
+            }
+            catch
+            {
+                try { _listener.Stop(); } catch {}
+                _listener = null;
+                _cts.Dispose();
+                _cts = null;
+                throw;
+            }
+
+            IsRunning = true;
+
+            _ = AcceptLoopAsync(_listener, isAudioControl: false, _cts.Token);
+            _ = AcceptLoopAsync(_audioControlListener, isAudioControl: true, _cts.Token);
+            await Task.CompletedTask;
+        }
+
+        private static TcpListener StartListener(IPAddress ipAddress, int port)
+        {
+            var listener = new TcpListener(ipAddress, port);
+            try
+            {
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                listener.ExclusiveAddressUse = false;
             }
             catch {}
 
-            _listener.Start();
-            IsRunning = true;
+            listener.Start();
+            return listener;
+        }
 
-            _ = AcceptLoopAsync(_cts.Token);
-            await Task.CompletedTask;
+        private static void CloseClientQuietly(NetworkStream? stream, TcpClient? client)
+        {
+            try
+            {
+                stream?.Close();
+                client?.Close();
+            }
+            catch {}
         }
 
         public void Stop()
@@ -61,40 +99,55 @@ namespace Suryacast.Core.Transport
             IsRunning = false;
             _cts?.Cancel();
 
-            try
-            {
-                _currentStream?.Close();
-                _currentClient?.Close();
-            }
-            catch {}
-
+            CloseClientQuietly(_currentStream, _currentClient);
             _currentClient = null;
             _currentStream = null;
 
-            try
-            {
-                _listener?.Stop();
-            }
-            catch {}
+            CloseClientQuietly(_audioControlStream, _audioControlClient);
+            _audioControlClient = null;
+            _audioControlStream = null;
+
+            try { _listener?.Stop(); } catch {}
+            try { _audioControlListener?.Stop(); } catch {}
+            _listener = null;
+            _audioControlListener = null;
+
+            _cts?.Dispose();
+            _cts = null;
 
             Metrics.Reset();
         }
 
-        private async Task AcceptLoopAsync(CancellationToken token)
+        private async Task AcceptLoopAsync(TcpListener listener, bool isAudioControl, CancellationToken token)
         {
-            while (!token.IsCancellationRequested && _listener != null)
+            while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    var client = await _listener.AcceptTcpClientAsync(token);
+                    var client = await listener.AcceptTcpClientAsync(token);
                     client.NoDelay = true; // Disable Nagle's algorithm for sub-10ms latency
                     client.ReceiveBufferSize = 512 * 1024; // 512KB low-latency socket buffer (prevents bufferbloat delay accumulation)
 
-                    _currentClient = client;
-                    _currentStream = client.GetStream();
-                    OnClientConnected?.Invoke(client);
+                    var stream = client.GetStream();
+                    if (isAudioControl)
+                    {
+                        var previousClient = _audioControlClient;
+                        var previousStream = _audioControlStream;
+                        _audioControlClient = client;
+                        _audioControlStream = stream;
+                        CloseClientQuietly(previousStream, previousClient);
+                    }
+                    else
+                    {
+                        var previousClient = _currentClient;
+                        var previousStream = _currentStream;
+                        _currentClient = client;
+                        _currentStream = stream;
+                        CloseClientQuietly(previousStream, previousClient);
+                        OnClientConnected?.Invoke(client);
+                    }
 
-                    _ = ProcessClientStreamAsync(client, _currentStream, token);
+                    _ = ProcessClientStreamAsync(client, stream, isAudioControl, token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -102,7 +155,7 @@ namespace Suryacast.Core.Transport
                 }
                 catch (Exception ex)
                 {
-                    if (IsRunning)
+                    if (IsRunning && !token.IsCancellationRequested)
                     {
                         OnError?.Invoke(ex);
                     }
@@ -110,9 +163,9 @@ namespace Suryacast.Core.Transport
             }
         }
 
-        private async Task ProcessClientStreamAsync(TcpClient client, NetworkStream stream, CancellationToken token)
+        private async Task ProcessClientStreamAsync(TcpClient client, NetworkStream stream, bool isAudioControl, CancellationToken token)
         {
-            byte[] payloadBuffer = new byte[1024 * 1024]; // 1MB initial buffer, expands dynamically
+            byte[]? stagingBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
 
             try
             {
@@ -123,26 +176,42 @@ namespace Suryacast.Core.Transport
                         break;
                     }
 
-                    if (header.PayloadLength > payloadBuffer.Length)
-                    {
-                        payloadBuffer = new byte[Math.Max(header.PayloadLength, payloadBuffer.Length * 2)];
-                    }
-
-                    int totalRead = 0;
-                    while (totalRead < header.PayloadLength)
-                    {
-                        int read = await stream.ReadAsync(payloadBuffer.AsMemory(totalRead, header.PayloadLength - totalRead), token);
-                        if (read <= 0) break;
-                        totalRead += read;
-                    }
-
-                    if (totalRead < header.PayloadLength)
+                    if (!ProtocolConstants.IsValidPayloadLength(header.PayloadLength))
                     {
                         break;
                     }
 
-                    byte[] framePayload = new byte[header.PayloadLength + 64];
-                    Buffer.BlockCopy(payloadBuffer, 0, framePayload, 0, header.PayloadLength);
+                    byte[] framePayload;
+                    if (header.PayloadLength == 0)
+                    {
+                        framePayload = Array.Empty<byte>();
+                    }
+                    else
+                    {
+                        if (stagingBuffer.Length < header.PayloadLength)
+                        {
+                            var oldBuffer = stagingBuffer;
+                            stagingBuffer = null;
+                            ArrayPool<byte>.Shared.Return(oldBuffer);
+                            stagingBuffer = ArrayPool<byte>.Shared.Rent(header.PayloadLength);
+                        }
+
+                        int totalRead = 0;
+                        while (totalRead < header.PayloadLength)
+                        {
+                            int read = await stream.ReadAsync(stagingBuffer.AsMemory(totalRead, header.PayloadLength - totalRead), token);
+                            if (read <= 0) break;
+                            totalRead += read;
+                        }
+
+                        if (totalRead < header.PayloadLength)
+                        {
+                            break;
+                        }
+
+                        framePayload = new byte[header.PayloadLength];
+                        Buffer.BlockCopy(stagingBuffer, 0, framePayload, 0, header.PayloadLength);
+                    }
 
                     Metrics.RecordFrame(header.Type, header.PayloadLength, header.PtsTimestamp);
                     OnFrameReceived?.Invoke(header, framePayload);
@@ -150,37 +219,61 @@ namespace Suryacast.Core.Transport
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                OnError?.Invoke(ex);
+                if (IsRunning && !token.IsCancellationRequested)
+                {
+                    OnError?.Invoke(ex);
+                }
             }
             finally
             {
-                try
+                if (stagingBuffer != null)
                 {
-                    stream.Close();
-                    client.Close();
+                    ArrayPool<byte>.Shared.Return(stagingBuffer);
                 }
-                catch {}
 
-                if (_currentClient == client)
+                CloseClientQuietly(stream, client);
+
+                if (isAudioControl)
                 {
-                    _currentClient = null;
-                    _currentStream = null;
-                    if (IsRunning)
+                    if (_audioControlClient == client)
                     {
-                        OnClientDisconnected?.Invoke();
+                        _audioControlClient = null;
+                        _audioControlStream = null;
+                    }
+                }
+                else
+                {
+                    if (_currentClient == client)
+                    {
+                        _currentClient = null;
+                        _currentStream = null;
+                        if (IsRunning)
+                        {
+                            OnClientDisconnected?.Invoke();
+                        }
                     }
                 }
             }
         }
 
-        public bool SendFrame(byte type, byte[] payload)
+        public bool SendFrame(byte type, byte[]? payload)
         {
-            if (_currentStream == null || !IsClientConnected) return false;
-
             try
             {
                 lock (_sendLock)
                 {
+                    NetworkStream? targetStream = null;
+                    if (IsAudioControlConnected && _audioControlStream != null)
+                    {
+                        targetStream = _audioControlStream;
+                    }
+                    else if (IsClientConnected && _currentStream != null)
+                    {
+                        targetStream = _currentStream;
+                    }
+
+                    if (targetStream == null) return false;
+
                     var header = new FrameHeader
                     {
                         Magic = ProtocolConstants.MAGIC,
@@ -192,12 +285,12 @@ namespace Suryacast.Core.Transport
                     Span<byte> headerBuffer = stackalloc byte[ProtocolConstants.HEADER_SIZE];
                     ProtocolSerializer.WriteHeader(headerBuffer, header);
 
-                    _currentStream.Write(headerBuffer);
+                    targetStream.Write(headerBuffer);
                     if (payload != null && payload.Length > 0)
                     {
-                        _currentStream.Write(payload, 0, payload.Length);
+                        targetStream.Write(payload, 0, payload.Length);
                     }
-                    _currentStream.Flush();
+                    targetStream.Flush();
                 }
                 return true;
             }
@@ -218,6 +311,11 @@ namespace Suryacast.Core.Transport
         {
             byte[] payload = ProtocolSerializer.SerializeTouchEvent(touch);
             return SendFrame(ProtocolConstants.TYPE_CONTROL_TOUCH, payload);
+        }
+
+        public bool SendKeyframeRequest()
+        {
+            return SendFrame(ProtocolConstants.TYPE_KEYFRAME_REQUEST, Array.Empty<byte>());
         }
     }
 }
