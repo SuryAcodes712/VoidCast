@@ -1,5 +1,6 @@
 using System;
 using NAudio.Wave;
+using Suryacast.Core.Audio;
 
 namespace Suryacast.App.Audio
 {
@@ -8,54 +9,96 @@ namespace Suryacast.App.Audio
         private WaveOutEvent? _waveOut;
         private BufferedWaveProvider? _waveProvider;
         private readonly object _lock = new object();
+        private readonly byte[] _trimDiscardBuffer = new byte[4096];
+
         public bool IsEnabled { get; set; } = true;
 
         public AudioPlayer()
         {
             try
             {
-                var waveFormat = new WaveFormat(48000, 16, 2);
+                var waveFormat = new WaveFormat(
+                    AudioBufferPolicy.SampleRate,
+                    AudioBufferPolicy.BitsPerSample,
+                    AudioBufferPolicy.Channels);
+
                 _waveProvider = new BufferedWaveProvider(waveFormat)
                 {
-                    BufferDuration = TimeSpan.FromMilliseconds(250),
+                    BufferDuration = TimeSpan.FromMilliseconds(AudioBufferPolicy.BufferDurationMs),
                     DiscardOnBufferOverflow = true
                 };
 
                 _waveOut = new WaveOutEvent
                 {
-                    DesiredLatency = 50,
+                    DesiredLatency = AudioBufferPolicy.DesiredLatencyMs,
                     NumberOfBuffers = 3
                 };
                 _waveOut.Init(_waveProvider);
                 _waveOut.Play();
             }
-            catch {}
+            catch { }
         }
 
-        public void PlaySamples(byte[] data, int length)
+        public void PlayPcmSamples(byte[] data, int length)
         {
-            if (!IsEnabled || _waveProvider == null || data == null || length <= 0) return;
+            if (!IsEnabled || _waveProvider == null || data == null || length <= 0 || length > data.Length)
+            {
+                return;
+            }
+
+            int alignedLength = AudioBufferPolicy.AlignToFrame(length);
+            if (alignedLength <= 0)
+            {
+                return;
+            }
 
             try
             {
                 lock (_lock)
                 {
-                    // Smooth low-latency audio guard:
-                    // Allow normal 40-70ms jitter absorption without buffer underruns or robotic distortion.
-                    // Only purge if backlog exceeds 140ms to avoid audio drift.
-                    if (_waveProvider.BufferedDuration.TotalMilliseconds > 140)
+                    if (_waveProvider == null)
                     {
-                        _waveProvider.ClearBuffer();
+                        return;
                     }
-                    _waveProvider.AddSamples(data, 0, length);
+
+                    // Smooth adaptive drift trimming: when backlog exceeds 90 ms, drain oldest
+                    // 4-byte-aligned frames down toward ~45 ms instead of wiping the buffer.
+                    int bytesToTrim = AudioBufferPolicy.CalculateBytesToTrim(_waveProvider.BufferedBytes);
+                    while (bytesToTrim > 0)
+                    {
+                        int chunk = Math.Min(bytesToTrim, _trimDiscardBuffer.Length);
+                        chunk = AudioBufferPolicy.AlignToFrame(chunk);
+                        if (chunk <= 0)
+                        {
+                            break;
+                        }
+
+                        int read = _waveProvider.Read(_trimDiscardBuffer, 0, chunk);
+                        if (read <= 0)
+                        {
+                            break;
+                        }
+
+                        bytesToTrim -= read;
+                    }
+
+                    _waveProvider.AddSamples(data, 0, alignedLength);
                 }
             }
-            catch {}
+            catch { }
+        }
+
+        public void PlaySamples(byte[] data, int length)
+        {
+            PlayPcmSamples(data, length);
         }
 
         public void PlaySamples(byte[] data)
         {
-            if (data != null) PlaySamples(data, data.Length);
+            if (data != null)
+            {
+                PlayPcmSamples(data, data.Length);
+            }
         }
 
         public void Clear()
@@ -67,19 +110,22 @@ namespace Suryacast.App.Audio
                     _waveProvider?.ClearBuffer();
                 }
             }
-            catch {}
+            catch { }
         }
 
         public void Dispose()
         {
             try
             {
-                _waveOut?.Stop();
-                _waveOut?.Dispose();
-                _waveOut = null;
-                _waveProvider = null;
+                lock (_lock)
+                {
+                    _waveOut?.Stop();
+                    _waveOut?.Dispose();
+                    _waveOut = null;
+                    _waveProvider = null;
+                }
             }
-            catch {}
+            catch { }
         }
     }
 }
