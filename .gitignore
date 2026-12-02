@@ -8,3 +8,8 @@ build/
 local.properties
 *.apk
 *.aab
+*.log
+.last_installed_time_*
+.installed_hash_*
+release/
+.worktrees/
