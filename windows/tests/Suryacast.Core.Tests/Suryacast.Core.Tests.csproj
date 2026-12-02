@@ -4,6 +4,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
@@ -16,6 +17,11 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\src\Suryacast.App\Rendering\D3d11Interop.cs" Link="Rendering\D3d11Interop.cs" />
+    <Compile Include="..\..\src\Suryacast.App\Rendering\YuvShaders.cs" Link="Rendering\YuvShaders.cs" />
   </ItemGroup>
 
   <ItemGroup>
