@@ -197,6 +197,11 @@ namespace Suryacast.Core.Adb
                 return false;
             }
 
+            if (!force && string.Equals(readyDevice.Serial, _lastConfiguredSerial, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
             return await ConfigureReadyDeviceAsync(readyDevice.Serial, progress, force);
         }
 

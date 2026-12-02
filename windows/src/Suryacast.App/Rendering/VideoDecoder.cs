@@ -401,7 +401,7 @@ namespace Suryacast.App.Rendering
                 }
             }
 
-            return *pixFmts;
+            return ffmpeg.avcodec_default_get_format(ctx, pixFmts);
         }
 
         private void DecodePacket(AVPacket* pkt)

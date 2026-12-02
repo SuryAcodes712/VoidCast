@@ -146,7 +146,7 @@ namespace Suryacast.App
 
                     var progress = new Progress<string>(status =>
                     {
-                        Dispatcher.Invoke(() =>
+                        Dispatcher.BeginInvoke(() =>
                         {
                             if (_server != null && _server.IsRunning && !_server.IsClientConnected)
                             {
@@ -353,13 +353,6 @@ namespace Suryacast.App
             BtnToggleServer.Style = (Style)FindResource("StopButton");
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFA, 0xCC, 0x15));
             TxtStatus.Text = "Ready — waiting for phone connection...";
-
-            // Silently check for ADB device without surfacing errors when USB Debugging is off
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(400);
-                await _adbService.PromptPhoneToStartCaptureAsync();
-            });
         }
 
         private void Server_OnClientConnected(System.Net.Sockets.TcpClient client)
@@ -374,10 +367,10 @@ namespace Suryacast.App
             _aacDecoder.Reset();
             _audioPlayer.Clear();
 
-            Dispatcher.Invoke(() =>
+            string clientIp = client.Client.RemoteEndPoint?.ToString() ?? "Unknown";
+            Dispatcher.BeginInvoke(() =>
             {
                 StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
-                string clientIp = client.Client.RemoteEndPoint?.ToString() ?? "Unknown";
                 TxtStatus.Text = $"Connected to Phone ({clientIp})";
                 PlaceholderPanel.Visibility = Visibility.Collapsed;
             });
@@ -395,7 +388,7 @@ namespace Suryacast.App
             _aacDecoder.Reset();
             _videoDecoder.Reset();
 
-            Dispatcher.Invoke(() =>
+            Dispatcher.BeginInvoke(() =>
             {
                 if (_server != null && _server.IsRunning)
                 {
@@ -523,7 +516,7 @@ namespace Suryacast.App
 
         private void Server_OnError(Exception ex)
         {
-            Dispatcher.Invoke(() =>
+            Dispatcher.BeginInvoke(() =>
             {
                 TxtStatus.Text = $"Network Notice: {ex.Message}";
             });

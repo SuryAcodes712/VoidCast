@@ -286,5 +286,74 @@ namespace Suryacast.Core.Tests
                 zeroServer.Stop();
             }
         }
+
+        private sealed class TrackingSyncContext : SynchronizationContext
+        {
+            public int PostCount;
+
+            public override void Post(SendOrPostCallback d, object? state)
+            {
+                Interlocked.Increment(ref PostCount);
+                ThreadPool.QueueUserWorkItem(_ => d(state));
+            }
+        }
+
+        [Fact]
+        public async Task TcpReceiverServer_NeverCapturesCallerSynchronizationContext()
+        {
+            var vListener = new TcpListener(IPAddress.Loopback, 0);
+            var aListener = new TcpListener(IPAddress.Loopback, 0);
+            vListener.Start();
+            aListener.Start();
+            int videoPort = ((IPEndPoint)vListener.LocalEndpoint).Port;
+            int audioControlPort = ((IPEndPoint)aListener.LocalEndpoint).Port;
+            vListener.Stop();
+            aListener.Stop();
+
+            var syncCtx = new TrackingSyncContext();
+            var prevCtx = SynchronizationContext.Current;
+            var server = new TcpReceiverServer(IPAddress.Loopback, videoPort, audioControlPort);
+            var frameReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.OnFrameReceived += (_, _) => frameReceived.TrySetResult(true);
+
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(syncCtx);
+                await server.StartAsync();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevCtx);
+            }
+
+            try
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, videoPort);
+                using var stream = client.GetStream();
+
+                byte[] payload = new byte[] { 1, 2, 3, 4 };
+                var header = new FrameHeader
+                {
+                    Magic = ProtocolConstants.MAGIC,
+                    Type = ProtocolConstants.TYPE_VIDEO_H264,
+                    PayloadLength = payload.Length,
+                    PtsTimestamp = 100
+                };
+                byte[] hdr = new byte[ProtocolConstants.HEADER_SIZE];
+                ProtocolSerializer.WriteHeader(hdr, header);
+                await stream.WriteAsync(hdr, 0, hdr.Length);
+                await stream.WriteAsync(payload, 0, payload.Length);
+                await stream.FlushAsync();
+
+                var completed = await Task.WhenAny(frameReceived.Task, Task.Delay(3000));
+                Assert.Same(frameReceived.Task, completed);
+                Assert.Equal(0, Volatile.Read(ref syncCtx.PostCount));
+            }
+            finally
+            {
+                server.Stop();
+            }
+        }
     }
 }

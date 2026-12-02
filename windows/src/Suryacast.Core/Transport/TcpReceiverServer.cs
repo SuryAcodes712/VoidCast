@@ -63,8 +63,9 @@ namespace Suryacast.Core.Transport
 
             IsRunning = true;
 
-            _ = AcceptLoopAsync(_listener, isAudioControl: false, _cts.Token);
-            _ = AcceptLoopAsync(_audioControlListener, isAudioControl: true, _cts.Token);
+            CancellationToken token = _cts.Token;
+            _ = Task.Run(() => AcceptLoopAsync(_listener, isAudioControl: false, token), token);
+            _ = Task.Run(() => AcceptLoopAsync(_audioControlListener, isAudioControl: true, token), token);
             await Task.CompletedTask;
         }
 
@@ -124,7 +125,7 @@ namespace Suryacast.Core.Transport
             {
                 try
                 {
-                    var client = await listener.AcceptTcpClientAsync(token);
+                    var client = await listener.AcceptTcpClientAsync(token).ConfigureAwait(false);
                     client.NoDelay = true; // Disable Nagle's algorithm for sub-10ms latency
                     client.ReceiveBufferSize = 128 * 1024; // 128KB low-latency socket buffer (prevents bufferbloat delay accumulation)
 
@@ -147,7 +148,7 @@ namespace Suryacast.Core.Transport
                         OnClientConnected?.Invoke(client);
                     }
 
-                    _ = ProcessClientStreamAsync(client, stream, isAudioControl, token);
+                    _ = Task.Run(() => ProcessClientStreamAsync(client, stream, isAudioControl, token), token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -165,13 +166,15 @@ namespace Suryacast.Core.Transport
 
         private async Task ProcessClientStreamAsync(TcpClient client, NetworkStream stream, bool isAudioControl, CancellationToken token)
         {
+            byte[] headerBuffer = new byte[ProtocolConstants.HEADER_SIZE];
             byte[]? stagingBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
 
             try
             {
                 while (!token.IsCancellationRequested && client.Connected)
                 {
-                    if (!ProtocolSerializer.ReadHeader(stream, out var header))
+                    FrameHeader? maybeHeader = await ProtocolSerializer.ReadHeaderAsync(stream, headerBuffer, token).ConfigureAwait(false);
+                    if (maybeHeader is not { } header)
                     {
                         break;
                     }
@@ -199,7 +202,7 @@ namespace Suryacast.Core.Transport
                         int totalRead = 0;
                         while (totalRead < header.PayloadLength)
                         {
-                            int read = await stream.ReadAsync(stagingBuffer.AsMemory(totalRead, header.PayloadLength - totalRead), token);
+                            int read = await stream.ReadAsync(stagingBuffer.AsMemory(totalRead, header.PayloadLength - totalRead), token).ConfigureAwait(false);
                             if (read <= 0) break;
                             totalRead += read;
                         }

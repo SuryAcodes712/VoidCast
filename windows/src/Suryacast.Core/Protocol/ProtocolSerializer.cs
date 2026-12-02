@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Suryacast.Core.Protocol
 {
@@ -67,13 +69,53 @@ namespace Suryacast.Core.Protocol
                 if (magic != ProtocolConstants.MAGIC) return false;
             }
 
-            header.Magic = magic;
-            header.Type = buffer[2];
-            header.PayloadLength = (buffer[3] << 24) | (buffer[4] << 16) | (buffer[5] << 8) | buffer[6];
-            header.PtsTimestamp = ((long)buffer[7] << 56) | ((long)buffer[8] << 48) | ((long)buffer[9] << 40) | ((long)buffer[10] << 32)
-                                | ((long)buffer[11] << 24) | ((long)buffer[12] << 16) | ((long)buffer[13] << 8) | (long)buffer[14];
-
+            header = DecodeHeader(buffer);
             return true;
+        }
+
+        public static async Task<FrameHeader?> ReadHeaderAsync(Stream stream, byte[] headerBuffer, CancellationToken cancellationToken)
+        {
+            int totalRead = 0;
+            while (totalRead < ProtocolConstants.HEADER_SIZE)
+            {
+                int read = await stream.ReadAsync(
+                    headerBuffer.AsMemory(totalRead, ProtocolConstants.HEADER_SIZE - totalRead),
+                    cancellationToken).ConfigureAwait(false);
+                if (read <= 0) return null;
+                totalRead += read;
+            }
+
+            short magic = (short)((headerBuffer[0] << 8) | headerBuffer[1]);
+            if (magic != ProtocolConstants.MAGIC)
+            {
+                byte[] singleByte = new byte[1];
+                int attempts = 0;
+                while (magic != ProtocolConstants.MAGIC && attempts < 65536)
+                {
+                    attempts++;
+                    Array.Copy(headerBuffer, 1, headerBuffer, 0, ProtocolConstants.HEADER_SIZE - 1);
+                    int nextRead = await stream.ReadAsync(singleByte.AsMemory(0, 1), cancellationToken).ConfigureAwait(false);
+                    if (nextRead <= 0) return null;
+                    headerBuffer[ProtocolConstants.HEADER_SIZE - 1] = singleByte[0];
+                    magic = (short)((headerBuffer[0] << 8) | headerBuffer[1]);
+                }
+
+                if (magic != ProtocolConstants.MAGIC) return null;
+            }
+
+            return DecodeHeader(headerBuffer);
+        }
+
+        private static FrameHeader DecodeHeader(ReadOnlySpan<byte> buffer)
+        {
+            return new FrameHeader
+            {
+                Magic = (short)((buffer[0] << 8) | buffer[1]),
+                Type = buffer[2],
+                PayloadLength = (buffer[3] << 24) | (buffer[4] << 16) | (buffer[5] << 8) | buffer[6],
+                PtsTimestamp = ((long)buffer[7] << 56) | ((long)buffer[8] << 48) | ((long)buffer[9] << 40) | ((long)buffer[10] << 32)
+                             | ((long)buffer[11] << 24) | ((long)buffer[12] << 16) | ((long)buffer[13] << 8) | (long)buffer[14]
+            };
         }
 
         public static byte[] SerializeConfigInfo(ConfigInfo config)
