@@ -78,14 +78,19 @@ namespace Suryacast.Core.Protocol
 
         public static byte[] SerializeConfigInfo(ConfigInfo config)
         {
-            // 21 bytes: width (4) + height (4) + dpi (4) + rotation (4) + codec (1) + fps (4)
-            byte[] payload = new byte[21];
+            // 21 bytes legacy + optional 4 bytes BitrateKbps = 25 bytes when BitrateKbps > 0
+            int size = config.BitrateKbps > 0 ? 25 : 21;
+            byte[] payload = new byte[size];
             WriteInt32BigEndian(payload, 0, config.Width);
             WriteInt32BigEndian(payload, 4, config.Height);
             WriteInt32BigEndian(payload, 8, config.Dpi);
             WriteInt32BigEndian(payload, 12, config.Rotation);
             payload[16] = config.Codec;
             WriteInt32BigEndian(payload, 17, config.Fps);
+            if (config.BitrateKbps > 0)
+            {
+                WriteInt32BigEndian(payload, 21, config.BitrateKbps);
+            }
             return payload;
         }
 
@@ -105,6 +110,8 @@ namespace Suryacast.Core.Protocol
                 config.Codec = payload[16];
             if (payload.Length >= 21)
                 config.Fps = ReadInt32BigEndian(payload, 17);
+            if (payload.Length >= 25)
+                config.BitrateKbps = ReadInt32BigEndian(payload, 21);
 
             return true;
         }

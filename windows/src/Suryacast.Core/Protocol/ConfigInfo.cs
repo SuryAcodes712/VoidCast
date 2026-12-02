@@ -8,6 +8,7 @@ namespace Suryacast.Core.Protocol
         public int Rotation { get; set; }
         public byte Codec { get; set; }
         public int Fps { get; set; }
+        public int BitrateKbps { get; set; }
 
         public ConfigInfo()
         {
@@ -17,9 +18,10 @@ namespace Suryacast.Core.Protocol
             Rotation = 0;
             Codec = ProtocolConstants.CODEC_H264;
             Fps = 60;
+            BitrateKbps = 0;
         }
 
-        public ConfigInfo(int width, int height, int dpi, int rotation, byte codec, int fps)
+        public ConfigInfo(int width, int height, int dpi, int rotation, byte codec, int fps, int bitrateKbps = 0)
         {
             Width = width;
             Height = height;
@@ -27,6 +29,7 @@ namespace Suryacast.Core.Protocol
             Rotation = rotation;
             Codec = codec;
             Fps = fps;
+            BitrateKbps = bitrateKbps;
         }
 
         public override string ToString()

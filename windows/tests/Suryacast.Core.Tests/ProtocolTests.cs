@@ -148,5 +148,116 @@ namespace Suryacast.Core.Tests
             Assert.Equal(0.75f, parsed.Y, precision: 3);
             Assert.Equal(1.0f, parsed.Pressure, precision: 3);
         }
+
+        [Fact]
+        public void ConfigInfo_SerializeAndParse_WithBitrateKbps()
+        {
+            var config = new ConfigInfo(
+                width: 1920,
+                height: 1080,
+                dpi: 320,
+                rotation: 1,
+                codec: ProtocolConstants.CODEC_H264,
+                fps: 60,
+                bitrateKbps: 24000
+            );
+
+            byte[] payload = ProtocolSerializer.SerializeConfigInfo(config);
+            Assert.Equal(25, payload.Length);
+
+            bool success = ProtocolSerializer.ParseConfigInfo(payload, out var parsed);
+
+            Assert.True(success);
+            Assert.Equal(1920, parsed.Width);
+            Assert.Equal(1080, parsed.Height);
+            Assert.Equal(320, parsed.Dpi);
+            Assert.Equal(1, parsed.Rotation);
+            Assert.Equal(ProtocolConstants.CODEC_H264, parsed.Codec);
+            Assert.Equal(60, parsed.Fps);
+            Assert.Equal(24000, parsed.BitrateKbps);
+        }
+
+        [Fact]
+        public void ConfigInfo_ParseLegacy21BytePayload_DefaultsBitrateToZero()
+        {
+            var legacy = new ConfigInfo(
+                width: 2560,
+                height: 1440,
+                dpi: 420,
+                rotation: 0,
+                codec: ProtocolConstants.CODEC_HEVC,
+                fps: 60
+            );
+
+            byte[] payload21 = ProtocolSerializer.SerializeConfigInfo(legacy);
+            Assert.Equal(21, payload21.Length);
+
+            bool success = ProtocolSerializer.ParseConfigInfo(payload21, out var parsed);
+
+            Assert.True(success);
+            Assert.Equal(2560, parsed.Width);
+            Assert.Equal(1440, parsed.Height);
+            Assert.Equal(420, parsed.Dpi);
+            Assert.Equal(0, parsed.Rotation);
+            Assert.Equal(ProtocolConstants.CODEC_HEVC, parsed.Codec);
+            Assert.Equal(60, parsed.Fps);
+            Assert.Equal(0, parsed.BitrateKbps);
+        }
+
+        [Fact]
+        public void PresetCatalog_DefaultIndex0_Returns1080p60H264_16MbpsWifi_24MbpsUsb()
+        {
+            var p0Wifi = PresetCatalog.GetPreset(0, isUsbTransport: false);
+            var p0Usb = PresetCatalog.GetPreset(0, isUsbTransport: true);
+            Assert.Equal(1920, p0Wifi.Width);
+            Assert.Equal(1080, p0Wifi.Height);
+            Assert.Equal(60, p0Wifi.Fps);
+            Assert.Equal(ProtocolConstants.CODEC_H264, p0Wifi.Codec);
+            Assert.Equal(16000, p0Wifi.BitrateKbps);
+            Assert.Equal(24000, p0Usb.BitrateKbps);
+
+            var p1Wifi = PresetCatalog.GetPreset(1, isUsbTransport: false);
+            var p1Usb = PresetCatalog.GetPreset(1, isUsbTransport: true);
+            Assert.Equal(2560, p1Wifi.Width);
+            Assert.Equal(1440, p1Wifi.Height);
+            Assert.Equal(60, p1Wifi.Fps);
+            Assert.Equal(ProtocolConstants.CODEC_HEVC, p1Wifi.Codec);
+            Assert.Equal(24000, p1Wifi.BitrateKbps);
+            Assert.Equal(35000, p1Usb.BitrateKbps);
+
+            var p2Wifi = PresetCatalog.GetPreset(2, isUsbTransport: false);
+            var p2Usb = PresetCatalog.GetPreset(2, isUsbTransport: true);
+            Assert.Equal(3840, p2Wifi.Width);
+            Assert.Equal(2160, p2Wifi.Height);
+            Assert.Equal(60, p2Wifi.Fps);
+            Assert.Equal(ProtocolConstants.CODEC_HEVC, p2Wifi.Codec);
+            Assert.Equal(35000, p2Wifi.BitrateKbps);
+            Assert.Equal(48000, p2Usb.BitrateKbps);
+
+            var p3Wifi = PresetCatalog.GetPreset(3, isUsbTransport: false);
+            var p3Usb = PresetCatalog.GetPreset(3, isUsbTransport: true);
+            Assert.Equal(3840, p3Wifi.Width);
+            Assert.Equal(2160, p3Wifi.Height);
+            Assert.Equal(120, p3Wifi.Fps);
+            Assert.Equal(ProtocolConstants.CODEC_HEVC, p3Wifi.Codec);
+            Assert.Equal(45000, p3Wifi.BitrateKbps);
+            Assert.Equal(65000, p3Usb.BitrateKbps);
+        }
+
+        [Fact]
+        public void IsValidPayloadLength_RejectsNegativeAndOversized()
+        {
+            Assert.Equal(0x06, ProtocolConstants.TYPE_AUDIO_AAC);
+            Assert.Equal(0x13, ProtocolConstants.TYPE_KEYFRAME_REQUEST);
+            Assert.Equal(8886, ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT);
+            Assert.Equal(8887, ProtocolConstants.DEFAULT_DISCOVERY_PORT);
+            Assert.Equal(16 * 1024 * 1024, ProtocolConstants.MAX_FRAME_PAYLOAD_BYTES);
+
+            Assert.True(ProtocolConstants.IsValidPayloadLength(0));
+            Assert.True(ProtocolConstants.IsValidPayloadLength(1048576));
+            Assert.True(ProtocolConstants.IsValidPayloadLength(ProtocolConstants.MAX_FRAME_PAYLOAD_BYTES));
+            Assert.False(ProtocolConstants.IsValidPayloadLength(-1));
+            Assert.False(ProtocolConstants.IsValidPayloadLength(16 * 1024 * 1024 + 1));
+        }
     }
 }

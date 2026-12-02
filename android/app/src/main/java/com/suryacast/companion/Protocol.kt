@@ -12,18 +12,25 @@ object Protocol {
     const val TYPE_CONFIG_INFO: Byte = 0x03
     const val TYPE_HEARTBEAT: Byte = 0x04
     const val TYPE_VIDEO_HEVC: Byte = 0x05
+    const val TYPE_AUDIO_AAC: Byte = 0x06
 
     // Control Frame Types
     const val TYPE_CONTROL_TOUCH: Byte = 0x10
     const val TYPE_CONTROL_KEY: Byte = 0x11
     const val TYPE_CONFIG_REQUEST: Byte = 0x12
+    const val TYPE_KEYFRAME_REQUEST: Byte = 0x13
 
     // Codec Constants
     const val CODEC_H264: Byte = 0x01
     const val CODEC_HEVC: Byte = 0x02
 
+    const val DEFAULT_AUDIO_CONTROL_PORT = 8886
+    const val DEFAULT_DISCOVERY_PORT = 8887
     const val DEFAULT_PORT = 8888
     const val HEADER_SIZE = 15
+    const val MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024
+
+    fun isValidPayloadLength(length: Int): Boolean = length in 0..MAX_FRAME_PAYLOAD_BYTES
 
     data class Header(
         val magic: Short,
@@ -38,7 +45,8 @@ object Protocol {
         val dpi: Int,
         val rotation: Int,
         val codec: Byte,
-        val fps: Int
+        val fps: Int,
+        val bitrateKbps: Int = 0
     )
 
     data class Touch(
@@ -119,14 +127,26 @@ object Protocol {
         return Header(magic, type, payloadLength, pts)
     }
 
-    fun serializeConfigInfo(width: Int, height: Int, dpi: Int, rotation: Int, codec: Byte, fps: Int): ByteArray {
-        val payload = ByteArray(21)
+    fun serializeConfigInfo(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        rotation: Int,
+        codec: Byte,
+        fps: Int,
+        bitrateKbps: Int = 0
+    ): ByteArray {
+        val size = if (bitrateKbps > 0) 25 else 21
+        val payload = ByteArray(size)
         writeInt32(payload, 0, width)
         writeInt32(payload, 4, height)
         writeInt32(payload, 8, dpi)
         writeInt32(payload, 12, rotation)
         payload[16] = codec
         writeInt32(payload, 17, fps)
+        if (bitrateKbps > 0) {
+            writeInt32(payload, 21, bitrateKbps)
+        }
         return payload
     }
 
@@ -138,8 +158,9 @@ object Protocol {
         val rotation = if (payload.size >= 16) readInt32(payload, 12) else 0
         val codec = if (payload.size >= 17) payload[16] else CODEC_H264
         val fps = if (payload.size >= 21) readInt32(payload, 17) else 60
+        val bitrateKbps = if (payload.size >= 25) readInt32(payload, 21) else 0
 
-        return Config(width, height, dpi, rotation, codec, fps)
+        return Config(width, height, dpi, rotation, codec, fps, bitrateKbps)
     }
 
     fun parseTouchEvent(payload: ByteArray): Touch? {
