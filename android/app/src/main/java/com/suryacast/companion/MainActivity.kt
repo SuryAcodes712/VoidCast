@@ -11,7 +11,6 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.View
 import android.widget.Button
-import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,8 +29,6 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
     private lateinit var txtStatus: TextView
     private lateinit var txtPresetSummary: TextView
     private lateinit var progressBar: ProgressBar
-    private lateinit var etManualIp: EditText
-    private lateinit var btnConnectIp: Button
     private lateinit var btnFindPc: Button
     private lateinit var btnEnableTouchControl: Button
     private lateinit var btnStartCapture: Button
@@ -71,15 +68,9 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         txtStatus = findViewById(R.id.txtStatus)
         txtPresetSummary = findViewById(R.id.txtPresetSummary)
         progressBar = findViewById(R.id.progressBar)
-        etManualIp = findViewById(R.id.etManualIp)
-        btnConnectIp = findViewById(R.id.btnConnectIp)
         btnFindPc = findViewById(R.id.btnFindPc)
         btnEnableTouchControl = findViewById(R.id.btnEnableTouchControl)
         btnStartCapture = findViewById(R.id.btnStartCapture)
-
-        ServerDiscovery.getSavedHost(this)?.let { savedIp ->
-            etManualIp.setText(savedIp)
-        }
 
         ScreenCaptureService.stateListener = this
         syncUiWithStreamingState()
@@ -91,19 +82,6 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
                 return@setOnClickListener
             }
             startDiscovery()
-        }
-
-        btnConnectIp.setOnClickListener {
-            if (isStreaming || ScreenCaptureService.isStreamingActive) {
-                txtStatus.text = "Screen mirroring is active. Stop first to switch PC."
-                return@setOnClickListener
-            }
-            val manualIp = etManualIp.text?.toString()?.trim().orEmpty()
-            if (manualIp.isEmpty()) {
-                txtStatus.text = "Enter your Windows PC IP address."
-                return@setOnClickListener
-            }
-            connectManualIp(manualIp)
         }
 
         btnStartCapture.setOnClickListener {
@@ -132,8 +110,8 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         }
         permissionsLauncher.launch(permissions.toTypedArray())
 
-        val handledDeepLink = handleIncomingIntent(intent)
-        if (!handledDeepLink && !isStreaming && activeTarget == null) {
+        handleIncomingIntent(intent)
+        if (!isStreaming && activeTarget == null) {
             startDiscovery()
         }
     }
@@ -144,23 +122,8 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         handleIncomingIntent(intent)
     }
 
-    private fun handleIncomingIntent(intent: Intent?): Boolean {
-        if (intent == null) return false
-
-        var handledUri = false
-        val uriString = intent.dataString
-        val deepLinkTarget = ServerDiscovery.parseConnectUri(uriString)
-        if (deepLinkTarget != null) {
-            handledUri = true
-            activeTarget = deepLinkTarget
-            ServerDiscovery.saveLastTarget(this, deepLinkTarget)
-            if (deepLinkTarget.host != "127.0.0.1") {
-                etManualIp.setText(deepLinkTarget.host)
-            }
-            txtStatus.text = "Connecting via QR / Link (${deepLinkTarget.host})..."
-            updatePresetSummary(deepLinkTarget)
-            syncPresetFromTargetHost(deepLinkTarget)
-        }
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
 
         val autoPrompt = intent.getBooleanExtra(EXTRA_AUTO_PROMPT, false)
         if (autoPrompt && !isStreaming && !isStarting && !ScreenCaptureService.isStreamingActive) {
@@ -171,46 +134,6 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
                     requestScreenCapture()
                 }
             }, 300)
-        }
-
-        return handledUri
-    }
-
-    private fun syncPresetFromTargetHost(target: ServerDiscovery.ConnectionTarget) {
-        progressBar.visibility = View.VISIBLE
-        CoroutineScope(Dispatchers.Main).launch {
-            val synced = discovery.connectToManualHost(this@MainActivity, target.host, target.port, target.audioControlPort)
-            progressBar.visibility = View.GONE
-            if (synced != null && !isStreaming && !isStarting) {
-                activeTarget = synced
-                updatePresetSummary(synced)
-                val label = synced.hostName ?: synced.host
-                txtStatus.text = "Ready to Cast to $label (${synced.host})"
-            }
-        }
-    }
-
-    private fun connectManualIp(ip: String) {
-        progressBar.visibility = View.VISIBLE
-        btnConnectIp.isEnabled = false
-        btnFindPc.isEnabled = false
-        txtStatus.text = "Connecting to $ip..."
-
-        CoroutineScope(Dispatchers.Main).launch {
-            val target = discovery.connectToManualHost(this@MainActivity, ip)
-            progressBar.visibility = View.GONE
-            btnConnectIp.isEnabled = true
-            btnFindPc.isEnabled = true
-
-            if (target != null) {
-                activeTarget = target
-                updatePresetSummary(target)
-                val label = target.hostName ?: target.host
-                val method = if (target.type == ServerDiscovery.ConnectionType.USB) "USB" else "Wi-Fi"
-                txtStatus.text = "Connected to $label via $method (${target.host})!"
-            } else {
-                txtStatus.text = "Could not reach $ip. Ensure Suryacast is running on PC."
-            }
         }
     }
 
@@ -243,14 +166,10 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             val host = ScreenCaptureService.connectedHost ?: "PC"
             txtStatus.text = "Mirroring screen live to PC ($host)"
             btnFindPc.isEnabled = false
-            btnConnectIp.isEnabled = false
-            etManualIp.isEnabled = false
         } else if (!isStarting) {
             btnStartCapture.text = getString(R.string.start_capture)
             btnStartCapture.setBackgroundColor(getColor(R.color.accent_green))
             btnFindPc.isEnabled = true
-            btnConnectIp.isEnabled = true
-            etManualIp.isEnabled = true
             val target = activeTarget
             if (target != null) {
                 val method = if (target.type == ServerDiscovery.ConnectionType.USB) "USB (0ms latency)" else "Wi-Fi"
@@ -289,7 +208,6 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
 
         progressBar.visibility = View.VISIBLE
         btnFindPc.isEnabled = false
-        btnConnectIp.isEnabled = false
         txtStatus.text = "Searching for Windows PC..."
 
         CoroutineScope(Dispatchers.Main).launch {
@@ -307,21 +225,17 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
 
             progressBar.visibility = View.GONE
             btnFindPc.isEnabled = !isStreaming
-            btnConnectIp.isEnabled = !isStreaming
             btnStartCapture.isEnabled = true
 
             if (!isStreaming && !isStarting) {
                 if (result != null) {
                     activeTarget = result
-                    if (result.type == ServerDiscovery.ConnectionType.WIFI && result.host != "127.0.0.1") {
-                        etManualIp.setText(result.host)
-                    }
                     val method = if (result.type == ServerDiscovery.ConnectionType.USB) "USB (0ms latency)" else "Wi-Fi"
                     val label = result.hostName ?: result.host
                     txtStatus.text = "Connected to $label via $method!"
                     updatePresetSummary(result)
                 } else {
-                    txtStatus.text = "Ready to Stream! (USB / Wi-Fi / Manual IP)"
+                    txtStatus.text = "Ready to Stream!"
                     updatePresetSummary(null)
                 }
             }
@@ -423,8 +337,6 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             btnStartCapture.text = getString(R.string.stop_capture)
             btnStartCapture.setBackgroundColor(getColor(android.R.color.holo_red_dark))
             btnFindPc.isEnabled = false
-            btnConnectIp.isEnabled = false
-            etManualIp.isEnabled = false
             txtStatus.text = "Mirroring screen live to PC ($host)"
         }
     }
@@ -436,8 +348,6 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             btnStartCapture.text = getString(R.string.start_capture)
             btnStartCapture.setBackgroundColor(getColor(R.color.accent_green))
             btnFindPc.isEnabled = true
-            btnConnectIp.isEnabled = true
-            etManualIp.isEnabled = true
             txtStatus.text = if (reason != null) "Streaming stopped: $reason" else "Ready to Stream!"
         }
     }
@@ -449,8 +359,6 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             btnStartCapture.text = getString(R.string.start_capture)
             btnStartCapture.setBackgroundColor(getColor(R.color.accent_green))
             btnFindPc.isEnabled = true
-            btnConnectIp.isEnabled = true
-            etManualIp.isEnabled = true
             txtStatus.text = error
         }
     }

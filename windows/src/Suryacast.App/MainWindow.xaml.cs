@@ -23,7 +23,6 @@ namespace Suryacast.App
     public partial class MainWindow : Window
     {
         private TcpReceiverServer? _server;
-        private ApkHttpServer? _apkHttpServer;
         private UdpDiscoveryResponder? _udpDiscoveryResponder;
         private readonly CancellationTokenSource _windowCts = new CancellationTokenSource();
         private readonly DispatcherTimer _metricsTimer;
@@ -89,55 +88,14 @@ namespace Suryacast.App
             _isAudioEnabled = ChkEnableAudio.IsChecked == true;
             Volatile.Write(ref _selectedPresetIndex, CmbPreset.SelectedIndex);
 
-            // 1. Auto-start TCP Receiver server on port 8888 (and audio/control on 8886)
+            // 1. Auto-start TCP Receiver server on default ports
             if (_server == null || !_server.IsRunning)
             {
                 BtnToggleServer_Click(this, new RoutedEventArgs());
             }
 
-            int videoPort = ParseListenPort();
-            int audioPort = videoPort > 2 ? videoPort - 2 : ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT;
-
-            // 2. Auto-start Wi-Fi APK download server on port 8889 & render pairing QR code
-            try
-            {
-                _apkHttpServer = new ApkHttpServer(8889, videoPort: videoPort, audioControlPort: audioPort);
-                _apkHttpServer.Start();
-                string downloadUrl = _apkHttpServer.GetDownloadUrl();
-                TxtWifiUrl.Text = downloadUrl;
-                RenderQrCode(_apkHttpServer.GetConnectDeepLinkUrl());
-            }
-            catch { }
-
-            // 3. Start silent background ADB check (only activates if authorized USB Debugging device is plugged in)
+            // 2. Start silent background ADB check (only activates if authorized USB Debugging device is plugged in)
             _ = Task.Run(() => AutoDeployLoopAsync(_windowCts.Token));
-        }
-
-        private void RenderQrCode(string payloadUrl)
-        {
-            try
-            {
-                byte[] pngBytes = ApkHttpServer.BuildQrPngBytes(payloadUrl);
-                using var ms = new MemoryStream(pngBytes);
-                var bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.StreamSource = ms;
-                bitmap.EndInit();
-                bitmap.Freeze();
-                ImgQrCode.Source = bitmap;
-            }
-            catch { }
-        }
-
-        private int ParseListenPort()
-        {
-            if (!int.TryParse(TxtPort.Text, out int port) || port <= 0 || port > 65535)
-            {
-                port = ProtocolConstants.DEFAULT_PORT;
-                TxtPort.Text = port.ToString();
-            }
-            return port;
         }
 
         private void StartDiscoveryResponder(int videoPort, int audioControlPort)
@@ -219,16 +177,6 @@ namespace Suryacast.App
                     await Task.Delay(4000, ct).ConfigureAwait(false);
                 }
             }
-        }
-
-        private void TxtWifiUrl_MouseDown(object sender, MouseButtonEventArgs e)
-        {
-            try
-            {
-                Clipboard.SetText(TxtWifiUrl.Text);
-                MessageBox.Show($"Copied download URL to clipboard:\n{TxtWifiUrl.Text}\n\nOpen this in Chrome on your phone to download the companion APK directly!", "Suryacast", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-            catch {}
         }
 
         private void BtnObsMode_Click(object sender, RoutedEventArgs e)
@@ -385,8 +333,8 @@ namespace Suryacast.App
                 return;
             }
 
-            int port = ParseListenPort();
-            int audioPort = port > 2 ? port - 2 : ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT;
+            int port = ProtocolConstants.DEFAULT_PORT;
+            int audioPort = ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT;
 
             _videoDecoder.Reset();
             _aacDecoder.Reset();
@@ -404,7 +352,7 @@ namespace Suryacast.App
             BtnToggleServer.Content = "Stop Listening";
             BtnToggleServer.Style = (Style)FindResource("StopButton");
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFA, 0xCC, 0x15));
-            TxtStatus.Text = $"Listening on port {port} (Ready for Wi-Fi / QR / USB Tethering connection)...";
+            TxtStatus.Text = "Ready — waiting for phone connection...";
 
             // Silently check for ADB device without surfacing errors when USB Debugging is off
             _ = Task.Run(async () =>
@@ -734,7 +682,6 @@ namespace Suryacast.App
         {
             _windowCts.Cancel();
             StopDiscoveryResponder();
-            _apkHttpServer?.Dispose();
             _metricsTimer.Stop();
             _noticeTimer.Stop();
             _server?.Stop();
