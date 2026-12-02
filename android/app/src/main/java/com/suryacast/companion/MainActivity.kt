@@ -7,6 +7,7 @@ import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.View
 import android.widget.Button
@@ -32,12 +33,14 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
     private lateinit var etManualIp: EditText
     private lateinit var btnConnectIp: Button
     private lateinit var btnFindPc: Button
+    private lateinit var btnEnableTouchControl: Button
     private lateinit var btnStartCapture: Button
 
     private val discovery = ServerDiscovery()
     private var activeTarget: ServerDiscovery.ConnectionTarget? = null
     private var isStreaming = false
     private var isStarting = false
+    private var isDiscovering = false
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -71,6 +74,7 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         etManualIp = findViewById(R.id.etManualIp)
         btnConnectIp = findViewById(R.id.btnConnectIp)
         btnFindPc = findViewById(R.id.btnFindPc)
+        btnEnableTouchControl = findViewById(R.id.btnEnableTouchControl)
         btnStartCapture = findViewById(R.id.btnStartCapture)
 
         ServerDiscovery.getSavedHost(this)?.let { savedIp ->
@@ -109,6 +113,15 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
                 isStarting = true
                 txtStatus.text = "Starting screen capture..."
                 requestScreenCapture()
+            }
+        }
+
+        btnEnableTouchControl.setOnClickListener {
+            if (SuryacastAccessibilityService.isEnabled()) {
+                txtStatus.text = "PC Mouse Control is already active!"
+            } else {
+                txtStatus.text = "Enable 'Suryacast Companion' in Accessibility Settings for PC mouse control."
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }
 
@@ -205,8 +218,19 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         super.onResume()
         ScreenCaptureService.stateListener = this
         syncUiWithStreamingState()
-        if (!isStreaming && !isStarting && activeTarget == null) {
+        updateTouchControlButtonState()
+        if (!isStreaming && !isStarting && !isDiscovering && activeTarget == null) {
             startDiscovery()
+        }
+    }
+
+    private fun updateTouchControlButtonState() {
+        if (SuryacastAccessibilityService.isEnabled()) {
+            btnEnableTouchControl.text = "✅ PC Mouse Control Active"
+            btnEnableTouchControl.setTextColor(getColor(R.color.accent_green))
+        } else {
+            btnEnableTouchControl.text = "🖱️ Enable PC Mouse Control"
+            btnEnableTouchControl.setTextColor(getColor(R.color.accent_cyan))
         }
     }
 
@@ -260,7 +284,8 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
     }
 
     private fun startDiscovery() {
-        if (isStreaming || isStarting) return
+        if (isStreaming || isStarting || isDiscovering) return
+        isDiscovering = true
 
         progressBar.visibility = View.VISIBLE
         btnFindPc.isEnabled = false
@@ -268,12 +293,16 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         txtStatus.text = "Searching for Windows PC..."
 
         CoroutineScope(Dispatchers.Main).launch {
-            val result = discovery.discoverServer(this@MainActivity) { statusMsg ->
-                runOnUiThread {
-                    if (!isStreaming && !isStarting) {
-                        txtStatus.text = statusMsg
+            val result = try {
+                discovery.discoverServer(this@MainActivity) { statusMsg ->
+                    runOnUiThread {
+                        if (!isStreaming && !isStarting) {
+                            txtStatus.text = statusMsg
+                        }
                     }
                 }
+            } finally {
+                isDiscovering = false
             }
 
             progressBar.visibility = View.GONE

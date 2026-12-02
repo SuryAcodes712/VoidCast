@@ -8,4 +8,5 @@
     <string name="searching">Searching for Windows PC...</string>
     <string name="channel_name">Suryacast Mirroring</string>
     <string name="channel_desc">Active screen and audio streaming service</string>
+    <string name="accessibility_service_description">Allows Suryacast 4K to inject optional PC mouse clicks and drags into your phone screen when enabled.</string>
 </resources>

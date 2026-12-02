@@ -391,12 +391,24 @@ class ScreenCaptureService : Service() {
         }, threadName).apply { start() }
     }
 
-    /**
-     * Hook for Task 8 (Android Accessibility Touch/Key Injection).
-     */
-    @Suppress("UNUSED_PARAMETER")
     private fun handleRemoteControlFrame(type: Byte, payload: ByteArray) {
-        // Reserved for Accessibility input injection in Task 8
+        when (type) {
+            Protocol.TYPE_CONTROL_TOUCH -> {
+                val touch = Protocol.parseTouchEvent(payload) ?: return
+                SuryacastAccessibilityService.dispatchTouch(touch.action, touch.x, touch.y)
+            }
+            Protocol.TYPE_CONTROL_KEY -> {
+                if (payload.size >= 5) {
+                    val keyCode = ((payload[1].toInt() and 0xFF) shl 24) or
+                        ((payload[2].toInt() and 0xFF) shl 16) or
+                        ((payload[3].toInt() and 0xFF) shl 8) or
+                        (payload[4].toInt() and 0xFF)
+                    if (payload[0] == 0.toByte()) {
+                        SuryacastAccessibilityService.performNavKey(keyCode)
+                    }
+                }
+            }
+        }
     }
 
     private fun checkAndHandleDisplayRotation() {

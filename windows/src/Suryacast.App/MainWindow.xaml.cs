@@ -1,8 +1,10 @@
 using System;
+using System.IO;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -10,7 +12,10 @@ using System.Windows.Threading;
 using Suryacast.App.Audio;
 using Suryacast.App.Rendering;
 using Suryacast.Core.Adb;
+using Suryacast.Core.Input;
+using Suryacast.Core.Network;
 using Suryacast.Core.Protocol;
+using Suryacast.Core.Rendering;
 using Suryacast.Core.Transport;
 
 namespace Suryacast.App
@@ -19,6 +24,7 @@ namespace Suryacast.App
     {
         private TcpReceiverServer? _server;
         private ApkHttpServer? _apkHttpServer;
+        private UdpDiscoveryResponder? _udpDiscoveryResponder;
         private readonly CancellationTokenSource _windowCts = new CancellationTokenSource();
         private readonly DispatcherTimer _metricsTimer;
         private readonly DispatcherTimer _noticeTimer;
@@ -26,8 +32,24 @@ namespace Suryacast.App
         private readonly AdbService _adbService = new AdbService();
 
         private readonly VideoDecoder _videoDecoder = new VideoDecoder();
+        private GpuVideoRenderer? _gpuRenderer;
+        private readonly AacAudioDecoder _aacDecoder = new AacAudioDecoder();
         private readonly AudioPlayer _audioPlayer = new AudioPlayer();
-        private WriteableBitmap? _videoBitmap;
+        private readonly object _aacDecodeLock = new object();
+        private byte[] _aacPcmScratch = Array.Empty<byte>();
+
+        private int _selectedPresetIndex = 0;
+        private volatile bool _isUsbClient = false;
+        private volatile bool _isAudioEnabled = true;
+        private int _activeVideoWidth = 0;
+        private int _activeVideoHeight = 0;
+        private int _lastUiVideoWidth = 0;
+        private int _lastUiVideoHeight = 0;
+        private int _uiDimUpdatePending = 0;
+        private long _lastKeyframeRequestMs = 0;
+        private bool _isPointerDownInVideo = false;
+        private float _lastNormX = 0.5f;
+        private float _lastNormY = 0.5f;
 
         private bool _isObsCleanMode = false;
         private WindowStyle _previousStyle = WindowStyle.SingleBorderWindow;
@@ -37,7 +59,8 @@ namespace Suryacast.App
         {
             InitializeComponent();
 
-            _videoDecoder.OnFrameDecoded += VideoDecoder_OnFrameDecoded;
+            _videoDecoder.OnYuvFrameDecoded += VideoDecoder_OnYuvFrameDecoded;
+            _videoDecoder.OnKeyframeNeeded += VideoDecoder_OnKeyframeNeeded;
 
             _metricsTimer = new DispatcherTimer
             {
@@ -59,24 +82,86 @@ namespace Suryacast.App
 
         private async void Window_Loaded(object sender, RoutedEventArgs e)
         {
-            // 1. Auto-start TCP Receiver server on port 8888
+            _gpuRenderer = new GpuVideoRenderer(ImgVideoFrame)
+            {
+                QualityEnhanceEnabled = ChkQualityEnhance.IsChecked == true
+            };
+            _isAudioEnabled = ChkEnableAudio.IsChecked == true;
+            Volatile.Write(ref _selectedPresetIndex, CmbPreset.SelectedIndex);
+
+            // 1. Auto-start TCP Receiver server on port 8888 (and audio/control on 8886)
             if (_server == null || !_server.IsRunning)
             {
                 BtnToggleServer_Click(this, new RoutedEventArgs());
             }
 
-            // 2. Auto-start Wi-Fi APK download server on port 8889
+            int videoPort = ParseListenPort();
+            int audioPort = videoPort > 2 ? videoPort - 2 : ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT;
+
+            // 2. Auto-start Wi-Fi APK download server on port 8889 & render pairing QR code
             try
             {
-                _apkHttpServer = new ApkHttpServer(8889);
+                _apkHttpServer = new ApkHttpServer(8889, videoPort: videoPort, audioControlPort: audioPort);
                 _apkHttpServer.Start();
                 string downloadUrl = _apkHttpServer.GetDownloadUrl();
                 TxtWifiUrl.Text = downloadUrl;
+                RenderQrCode(_apkHttpServer.GetConnectDeepLinkUrl());
             }
-            catch {}
+            catch { }
 
-            // 3. Start background auto-installer loop (polls until phone connected)
+            // 3. Start silent background ADB check (only activates if authorized USB Debugging device is plugged in)
             _ = Task.Run(() => AutoDeployLoopAsync(_windowCts.Token));
+        }
+
+        private void RenderQrCode(string payloadUrl)
+        {
+            try
+            {
+                byte[] pngBytes = ApkHttpServer.BuildQrPngBytes(payloadUrl);
+                using var ms = new MemoryStream(pngBytes);
+                var bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.StreamSource = ms;
+                bitmap.EndInit();
+                bitmap.Freeze();
+                ImgQrCode.Source = bitmap;
+            }
+            catch { }
+        }
+
+        private int ParseListenPort()
+        {
+            if (!int.TryParse(TxtPort.Text, out int port) || port <= 0 || port > 65535)
+            {
+                port = ProtocolConstants.DEFAULT_PORT;
+                TxtPort.Text = port.ToString();
+            }
+            return port;
+        }
+
+        private void StartDiscoveryResponder(int videoPort, int audioControlPort)
+        {
+            try
+            {
+                _udpDiscoveryResponder?.Dispose();
+                _udpDiscoveryResponder = new UdpDiscoveryResponder(
+                    activeConfigProvider: () => PresetCatalog.GetPreset(Volatile.Read(ref _selectedPresetIndex), isUsbTransport: false),
+                    videoPort: videoPort,
+                    audioControlPort: audioControlPort);
+                _udpDiscoveryResponder.Start();
+            }
+            catch { }
+        }
+
+        private void StopDiscoveryResponder()
+        {
+            try
+            {
+                _udpDiscoveryResponder?.Dispose();
+            }
+            catch { }
+            _udpDiscoveryResponder = null;
         }
 
         private async Task AutoDeployLoopAsync(CancellationToken ct)
@@ -112,7 +197,7 @@ namespace Suryacast.App
                         });
                     });
 
-                    bool deployed = await _adbService.DeployOrUpdateCompanionAsync(progress).ConfigureAwait(false);
+                    bool deployed = await _adbService.CheckAndConfigureIfUsbDebuggingPresentAsync(progress).ConfigureAwait(false);
                     if (deployed)
                     {
                         // Companion app was installed/verified and launched!
@@ -121,7 +206,7 @@ namespace Suryacast.App
                     }
                     else
                     {
-                        // Check again every 3.5 seconds
+                        // Quietly re-check every 3.5 seconds without surfacing ADB errors to Wi-Fi/QR users
                         await Task.Delay(3500, ct).ConfigureAwait(false);
                     }
                 }
@@ -129,13 +214,8 @@ namespace Suryacast.App
                 {
                     break;
                 }
-                catch (Exception ex)
+                catch
                 {
-                    Dispatcher.Invoke(() =>
-                    {
-                        if (_server != null && _server.IsRunning && !_server.IsClientConnected)
-                            TxtStatus.Text = $"Device Check: {ex.Message}";
-                    });
                     await Task.Delay(4000, ct).ConfigureAwait(false);
                 }
             }
@@ -280,9 +360,17 @@ namespace Suryacast.App
         {
             if (_server != null && _server.IsRunning)
             {
+                StopDiscoveryResponder();
                 _server.Stop();
                 _server = null;
+                _isUsbClient = false;
+                _isPointerDownInVideo = false;
+                Volatile.Write(ref _activeVideoWidth, 0);
+                Volatile.Write(ref _activeVideoHeight, 0);
+                Volatile.Write(ref _lastUiVideoWidth, 0);
+                Volatile.Write(ref _lastUiVideoHeight, 0);
                 _videoDecoder.Reset();
+                _aacDecoder.Reset();
                 _audioPlayer.Clear();
 
                 BtnToggleServer.Content = "Start Listening";
@@ -297,29 +385,28 @@ namespace Suryacast.App
                 return;
             }
 
-            if (!int.TryParse(TxtPort.Text, out int port))
-            {
-                port = ProtocolConstants.DEFAULT_PORT;
-                TxtPort.Text = port.ToString();
-            }
+            int port = ParseListenPort();
+            int audioPort = port > 2 ? port - 2 : ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT;
 
             _videoDecoder.Reset();
+            _aacDecoder.Reset();
             _audioPlayer.Clear();
 
-            _server = new TcpReceiverServer(IPAddress.Any, port);
+            _server = new TcpReceiverServer(IPAddress.Any, port, audioPort);
             _server.OnClientConnected += Server_OnClientConnected;
             _server.OnClientDisconnected += Server_OnClientDisconnected;
             _server.OnFrameReceived += Server_OnFrameReceived;
             _server.OnError += Server_OnError;
 
             await _server.StartAsync();
+            StartDiscoveryResponder(port, _server.AudioControlPort);
 
             BtnToggleServer.Content = "Stop Listening";
             BtnToggleServer.Style = (Style)FindResource("StopButton");
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFA, 0xCC, 0x15));
-            TxtStatus.Text = $"Listening on port {port} (Ready for USB / Wi-Fi connection)...";
+            TxtStatus.Text = $"Listening on port {port} (Ready for Wi-Fi / QR / USB Tethering connection)...";
 
-            // When listening starts (or restarts), automatically wake phone and prompt user to cast
+            // Silently check for ADB device without surfacing errors when USB Debugging is off
             _ = Task.Run(async () =>
             {
                 await Task.Delay(400);
@@ -329,8 +416,16 @@ namespace Suryacast.App
 
         private void Server_OnClientConnected(System.Net.Sockets.TcpClient client)
         {
+            _isUsbClient = client.Client.RemoteEndPoint is IPEndPoint ep && IPAddress.IsLoopback(ep.Address);
+            _isPointerDownInVideo = false;
+            Volatile.Write(ref _activeVideoWidth, 0);
+            Volatile.Write(ref _activeVideoHeight, 0);
+            Volatile.Write(ref _lastUiVideoWidth, 0);
+            Volatile.Write(ref _lastUiVideoHeight, 0);
             _videoDecoder.Reset();
+            _aacDecoder.Reset();
             _audioPlayer.Clear();
+
             Dispatcher.Invoke(() =>
             {
                 StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
@@ -342,8 +437,16 @@ namespace Suryacast.App
 
         private void Server_OnClientDisconnected()
         {
+            _isUsbClient = false;
+            _isPointerDownInVideo = false;
+            Volatile.Write(ref _activeVideoWidth, 0);
+            Volatile.Write(ref _activeVideoHeight, 0);
+            Volatile.Write(ref _lastUiVideoWidth, 0);
+            Volatile.Write(ref _lastUiVideoHeight, 0);
             _audioPlayer.Clear();
+            _aacDecoder.Reset();
             _videoDecoder.Reset();
+
             Dispatcher.Invoke(() =>
             {
                 if (_server != null && _server.IsRunning)
@@ -371,10 +474,24 @@ namespace Suryacast.App
                     _videoDecoder.FeedData(payload, header.PayloadLength, isHevc: true);
                     break;
 
-                case ProtocolConstants.TYPE_AUDIO_DATA:
-                    if (ChkEnableAudio.IsChecked == true)
+                case ProtocolConstants.TYPE_AUDIO_AAC:
+                    if (_isAudioEnabled && header.PayloadLength > 0)
                     {
-                        _audioPlayer.PlaySamples(payload, header.PayloadLength);
+                        lock (_aacDecodeLock)
+                        {
+                            int pcmBytes = _aacDecoder.Decode(payload.AsSpan(0, header.PayloadLength), ref _aacPcmScratch);
+                            if (pcmBytes > 0)
+                            {
+                                _audioPlayer.PlayPcmSamples(_aacPcmScratch, pcmBytes);
+                            }
+                        }
+                    }
+                    break;
+
+                case ProtocolConstants.TYPE_AUDIO_DATA:
+                    if (_isAudioEnabled && header.PayloadLength > 0)
+                    {
+                        _audioPlayer.PlayPcmSamples(payload, header.PayloadLength);
                     }
                     break;
 
@@ -382,8 +499,13 @@ namespace Suryacast.App
                     if (ProtocolSerializer.ParseConfigInfo(payload.AsSpan(0, header.PayloadLength), out var config))
                     {
                         _currentConfig = config;
+                        if (config.Width > 0 && config.Height > 0)
+                        {
+                            Volatile.Write(ref _activeVideoWidth, config.Width);
+                            Volatile.Write(ref _activeVideoHeight, config.Height);
+                        }
                         _videoDecoder.Reset();
-                        Dispatcher.Invoke(() =>
+                        Dispatcher.BeginInvoke(() =>
                         {
                             TxtResolution.Text = $"{config.Width} x {config.Height}";
                         });
@@ -392,98 +514,63 @@ namespace Suryacast.App
             }
         }
 
-        private readonly object _frameLock = new object();
-        private byte[]? _stagedFrameBuffer;
-        private int _stagedWidth;
-        private int _stagedHeight;
-        private int _stagedStride;
-        private bool _renderScheduled = false;
-
-        private void VideoDecoder_OnFrameDecoded(IntPtr bgraBuffer, int width, int height, int stride)
+        private void VideoDecoder_OnYuvFrameDecoded(DecodedYuvFrame frame)
         {
-            int bufferSize = height * stride;
-            if (bufferSize <= 0) return;
+            int width = frame.Width;
+            int height = frame.Height;
+            Volatile.Write(ref _activeVideoWidth, width);
+            Volatile.Write(ref _activeVideoHeight, height);
 
-            lock (_frameLock)
+            if (_gpuRenderer != null)
             {
-                if (_stagedFrameBuffer == null || _stagedFrameBuffer.Length < bufferSize)
-                {
-                    _stagedFrameBuffer = new byte[bufferSize];
-                }
-
-                System.Runtime.InteropServices.Marshal.Copy(bgraBuffer, _stagedFrameBuffer, 0, bufferSize);
-                _stagedWidth = width;
-                _stagedHeight = height;
-                _stagedStride = stride;
-
-                if (!_renderScheduled)
-                {
-                    _renderScheduled = true;
-                    Dispatcher.BeginInvoke(DispatcherPriority.Normal, RenderStagedFrame);
-                }
+                _gpuRenderer.PresentFrame(frame);
             }
-        }
-
-        private void RenderStagedFrame()
-        {
-            try
+            else
             {
-                lock (_frameLock)
+                frame.Dispose();
+            }
+
+            if ((width != Volatile.Read(ref _lastUiVideoWidth) || height != Volatile.Read(ref _lastUiVideoHeight)) &&
+                Interlocked.CompareExchange(ref _uiDimUpdatePending, 1, 0) == 0)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
                 {
-                    _renderScheduled = false;
-
-                    if (_stagedFrameBuffer == null || _stagedWidth <= 0 || _stagedHeight <= 0) return;
-
-                    int width = _stagedWidth;
-                    int height = _stagedHeight;
-                    int stride = _stagedStride;
-
-                    if (PlaceholderPanel.Visibility != Visibility.Collapsed)
-                    {
-                        PlaceholderPanel.Visibility = Visibility.Collapsed;
-                    }
-
-                    if (_videoBitmap == null || _videoBitmap.PixelWidth != width || _videoBitmap.PixelHeight != height)
-                    {
-                        _videoBitmap = new WriteableBitmap(
-                            width,
-                            height,
-                            96,
-                            96,
-                            PixelFormats.Bgra32,
-                            null
-                        );
-                        ImgVideoFrame.Source = _videoBitmap;
-                        TxtResolution.Text = $"{width} x {height}";
-                    }
-
-                    _videoBitmap.Lock();
                     try
                     {
-                        int backStride = _videoBitmap.BackBufferStride;
-                        if (backStride == stride)
+                        int latestW = Volatile.Read(ref _activeVideoWidth);
+                        int latestH = Volatile.Read(ref _activeVideoHeight);
+                        if (latestW > 0 && latestH > 0)
                         {
-                            System.Runtime.InteropServices.Marshal.Copy(_stagedFrameBuffer, 0, _videoBitmap.BackBuffer, height * stride);
-                        }
-                        else
-                        {
-                            int copyBytes = Math.Min(stride, backStride);
-                            IntPtr dst = _videoBitmap.BackBuffer;
-                            for (int y = 0; y < height; y++)
+                            Volatile.Write(ref _lastUiVideoWidth, latestW);
+                            Volatile.Write(ref _lastUiVideoHeight, latestH);
+                            if (PlaceholderPanel.Visibility != Visibility.Collapsed)
                             {
-                                System.Runtime.InteropServices.Marshal.Copy(_stagedFrameBuffer, y * stride, dst, copyBytes);
-                                dst += backStride;
+                                PlaceholderPanel.Visibility = Visibility.Collapsed;
                             }
+                            TxtResolution.Text = $"{latestW} x {latestH}";
                         }
-                        _videoBitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
                     }
                     finally
                     {
-                        _videoBitmap.Unlock();
+                        Volatile.Write(ref _uiDimUpdatePending, 0);
                     }
-                }
+                });
             }
-            catch {}
+        }
+
+        private void VideoDecoder_OnKeyframeNeeded()
+        {
+            long now = Environment.TickCount64;
+            long prev = Interlocked.Read(ref _lastKeyframeRequestMs);
+            if (now - prev < 250)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _lastKeyframeRequestMs, now, prev) == prev)
+            {
+                _server?.SendKeyframeRequest();
+            }
         }
 
         private void Server_OnError(Exception ex)
@@ -519,6 +606,33 @@ namespace Suryacast.App
             }
         }
 
+        private void CmbPreset_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (CmbPreset != null)
+            {
+                Volatile.Write(ref _selectedPresetIndex, CmbPreset.SelectedIndex);
+            }
+        }
+
+        private void ChkQualityEnhance_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_gpuRenderer != null)
+            {
+                _gpuRenderer.QualityEnhanceEnabled = ChkQualityEnhance.IsChecked == true;
+            }
+        }
+
+        private void ChkEnableAudio_Changed(object sender, RoutedEventArgs e)
+        {
+            bool enabled = ChkEnableAudio.IsChecked == true;
+            _isAudioEnabled = enabled;
+            _audioPlayer.IsEnabled = enabled;
+            if (!enabled)
+            {
+                _audioPlayer.Clear();
+            }
+        }
+
         private void BtnApplyPreset_Click(object sender, RoutedEventArgs e)
         {
             if (_server == null || !_server.IsClientConnected)
@@ -527,43 +641,12 @@ namespace Suryacast.App
                 return;
             }
 
-            int width = 3840;
-            int height = 2160;
-            int fps = 120;
-            byte codec = ProtocolConstants.CODEC_HEVC;
-
-            switch (CmbPreset.SelectedIndex)
-            {
-                case 0: // 1080p 60fps H264
-                    width = 1920;
-                    height = 1080;
-                    fps = 60;
-                    codec = ProtocolConstants.CODEC_H264;
-                    break;
-                case 1: // 1440p 60fps HEVC
-                    width = 2560;
-                    height = 1440;
-                    fps = 60;
-                    codec = ProtocolConstants.CODEC_HEVC;
-                    break;
-                case 2: // 4K 60fps HEVC
-                    width = 3840;
-                    height = 2160;
-                    fps = 60;
-                    codec = ProtocolConstants.CODEC_HEVC;
-                    break;
-                case 3: // 4K 120fps HEVC
-                    width = 3840;
-                    height = 2160;
-                    fps = 120;
-                    codec = ProtocolConstants.CODEC_HEVC;
-                    break;
-            }
-
-            bool sent = _server.SendConfigRequest(width, height, fps, codec);
+            ConfigInfo preset = PresetCatalog.GetPreset(CmbPreset.SelectedIndex, _isUsbClient);
+            byte[] payload = ProtocolSerializer.SerializeConfigInfo(preset);
+            bool sent = _server.SendFrame(ProtocolConstants.TYPE_CONFIG_REQUEST, payload);
             if (sent)
             {
-                TxtStatus.Text = $"Applied Preset: {width}x{height} @ {fps}fps to Phone";
+                TxtStatus.Text = $"Applied Preset: {preset.Width}x{preset.Height} @ {preset.Fps}fps ({preset.BitrateKbps / 1000} Mbps) to Phone";
             }
         }
 
@@ -575,7 +658,10 @@ namespace Suryacast.App
                 return;
             }
 
-            ForwardTouch(TouchEvent.ACTION_DOWN, e);
+            if (e.ChangedButton == MouseButton.Left)
+            {
+                ForwardTouch(TouchEvent.ACTION_DOWN, e);
+            }
         }
 
         private void ViewportGrid_MouseMove(object sender, MouseEventArgs e)
@@ -588,32 +674,73 @@ namespace Suryacast.App
 
         private void ViewportGrid_MouseUp(object sender, MouseButtonEventArgs e)
         {
-            ForwardTouch(TouchEvent.ACTION_UP, e);
+            if (e.ChangedButton == MouseButton.Left)
+            {
+                ForwardTouch(TouchEvent.ACTION_UP, e);
+            }
         }
 
         private void ForwardTouch(byte action, MouseEventArgs e)
         {
-            if (ChkEnableTouch.IsChecked != true || _server == null || !_server.IsClientConnected) return;
+            if (ChkEnableTouch.IsChecked != true || _server == null || !_server.IsClientConnected)
+            {
+                _isPointerDownInVideo = false;
+                return;
+            }
 
             Point pos = e.GetPosition(ViewportGrid);
             double w = ViewportGrid.ActualWidth;
             double h = ViewportGrid.ActualHeight;
-            if (w <= 0 || h <= 0) return;
+            int videoW = Volatile.Read(ref _activeVideoWidth);
+            int videoH = Volatile.Read(ref _activeVideoHeight);
 
-            float normX = Math.Clamp((float)(pos.X / w), 0f, 1f);
-            float normY = Math.Clamp((float)(pos.Y / h), 0f, 1f);
+            bool insideVideo = ViewportTouchMapper.TryMapToVideo(
+                pos.X, pos.Y, w, h, videoW, videoH, out float normX, out float normY);
 
-            _server.SendTouchEvent(new TouchEvent(action, 0, normX, normY));
+            if (action == TouchEvent.ACTION_DOWN)
+            {
+                if (!insideVideo)
+                {
+                    _isPointerDownInVideo = false;
+                    return;
+                }
+                _isPointerDownInVideo = true;
+                _lastNormX = normX;
+                _lastNormY = normY;
+                _server.SendTouchEvent(new TouchEvent(TouchEvent.ACTION_DOWN, 0, normX, normY));
+                return;
+            }
+
+            if (action == TouchEvent.ACTION_MOVE)
+            {
+                if (!_isPointerDownInVideo || !insideVideo) return;
+                _lastNormX = normX;
+                _lastNormY = normY;
+                _server.SendTouchEvent(new TouchEvent(TouchEvent.ACTION_MOVE, 0, normX, normY));
+                return;
+            }
+
+            if (action == TouchEvent.ACTION_UP)
+            {
+                if (!_isPointerDownInVideo) return;
+                _isPointerDownInVideo = false;
+                float upX = insideVideo ? normX : _lastNormX;
+                float upY = insideVideo ? normY : _lastNormY;
+                _server.SendTouchEvent(new TouchEvent(TouchEvent.ACTION_UP, 0, upX, upY));
+            }
         }
 
         protected override void OnClosed(EventArgs e)
         {
             _windowCts.Cancel();
+            StopDiscoveryResponder();
             _apkHttpServer?.Dispose();
             _metricsTimer.Stop();
             _noticeTimer.Stop();
             _server?.Stop();
+            _gpuRenderer?.Dispose();
             _videoDecoder.Dispose();
+            _aacDecoder.Dispose();
             _audioPlayer.Dispose();
             base.OnClosed(e);
         }

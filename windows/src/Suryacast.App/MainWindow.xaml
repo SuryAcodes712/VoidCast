@@ -158,7 +158,7 @@
                             <MenuItem x:Name="MenuAlwaysOnTop" Header="Always on Top (for Previewing)" IsCheckable="True" Click="MenuAlwaysOnTop_Click"/>
                             <Separator Background="#262C3A"/>
                             <MenuItem Header="Apply 1080p 60 FPS" Click="MenuPreset1080_Click"/>
-                            <MenuItem Header="Apply 1440p 60 FPS" Click="MenuPreset1440_Click"/>
+                            <MenuItem Header="Apply Native / 1440p+ 60 FPS" Click="MenuPreset1440_Click"/>
                             <MenuItem Header="Apply 4K 120 FPS" Click="MenuPreset4K120_Click"/>
                         </ContextMenu>
                     </Grid.ContextMenu>
@@ -191,12 +191,14 @@
                         <Separator Background="#262C3A" Margin="0,0,0,16"/>
 
                         <TextBlock Text="Streaming Quality Preset" FontSize="15" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,0,10"/>
-                        <ComboBox x:Name="CmbPreset" SelectedIndex="0" Height="34" Margin="0,0,0,10" Background="#1E293B" Foreground="#000000" FontSize="12">
-                            <ComboBoxItem Content="1080p @ 60 FPS (H.264 Balanced)"/>
-                            <ComboBoxItem Content="1440p @ 60 FPS (H.264 / HEVC)"/>
-                            <ComboBoxItem Content="4K UHD @ 60 FPS (HEVC High Bitrate)"/>
-                            <ComboBoxItem Content="4K UHD @ 120 FPS (HEVC Ultra Gaming)"/>
+                        <ComboBox x:Name="CmbPreset" SelectedIndex="0" Height="34" Margin="0,0,0,10" Background="#1E293B" Foreground="#000000" FontSize="12" SelectionChanged="CmbPreset_SelectionChanged">
+                            <ComboBoxItem Content="1080p @ 60 FPS (Crisp Low-End Safe)"/>
+                            <ComboBoxItem Content="Native / 1440p+ @ 60 FPS"/>
+                            <ComboBoxItem Content="4K UHD @ 60 FPS"/>
+                            <ComboBoxItem Content="4K UHD @ 120 FPS"/>
                         </ComboBox>
+
+                        <CheckBox x:Name="ChkQualityEnhance" Content="Quality Enhance (GPU Crispness)" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,12" Checked="ChkQualityEnhance_Changed" Unchecked="ChkQualityEnhance_Changed"/>
 
                         <Button x:Name="BtnApplyPreset" Content="Apply Preset to Phone" Style="{StaticResource ActionButton}" Height="34" Margin="0,0,0,20" Click="BtnApplyPreset_Click"/>
 
@@ -208,14 +210,17 @@
 
                         <Border Background="#1E293B" CornerRadius="8" Padding="12" Margin="0,0,0,16" BorderBrush="#334155" BorderThickness="1">
                             <StackPanel>
-                                <TextBlock Text="📲 Install on Phone over Wi-Fi" FontWeight="Bold" FontSize="12" Foreground="#38BDF8"/>
-                                <TextBlock Text="Open this link in Chrome on your phone:" FontSize="11" Foreground="#94A3B8" Margin="0,4,0,2"/>
-                                <TextBlock x:Name="TxtWifiUrl" Text="http://192.168.1.8:8889" FontSize="13" FontWeight="Bold" Foreground="#4ADE80" Cursor="Hand" MouseDown="TxtWifiUrl_MouseDown"/>
-                                <TextBlock Text="Tap it on your phone to download &amp; install directly." FontSize="10" Foreground="#64748B" Margin="0,2,0,0"/>
+                                <TextBlock Text="📲 Pair &amp; Install over Wi-Fi" FontWeight="Bold" FontSize="12" Foreground="#38BDF8"/>
+                                <TextBlock Text="Scan QR in Suryacast or open this link in Chrome:" FontSize="11" Foreground="#94A3B8" Margin="0,4,0,2"/>
+                                <TextBlock x:Name="TxtWifiUrl" Text="http://192.168.1.8:8889/" FontSize="13" FontWeight="Bold" Foreground="#4ADE80" Cursor="Hand" MouseDown="TxtWifiUrl_MouseDown"/>
+                                <Border Background="#FFFFFF" CornerRadius="6" Padding="6" HorizontalAlignment="Center" Margin="0,10,0,6">
+                                    <Image x:Name="ImgQrCode" Width="132" Height="132" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+                                </Border>
+                                <TextBlock Text="No USB Debugging required. Scan or enter PC IP in the Android app." FontSize="10" Foreground="#64748B" TextWrapping="Wrap" TextAlignment="Center"/>
                             </StackPanel>
                         </Border>
 
-                        <CheckBox x:Name="ChkEnableAudio" Content="Receive Audio (PCM 48kHz)" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,10"/>
+                        <CheckBox x:Name="ChkEnableAudio" Content="Receive Audio (AAC-LC 48kHz)" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,10" Checked="ChkEnableAudio_Changed" Unchecked="ChkEnableAudio_Changed"/>
                         <CheckBox x:Name="ChkEnableTouch" Content="Forward PC Mouse to Phone" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,18"/>
 
                         <Border Background="#0F172A" CornerRadius="6" Padding="10" BorderBrush="#1E293B" BorderThickness="1">
