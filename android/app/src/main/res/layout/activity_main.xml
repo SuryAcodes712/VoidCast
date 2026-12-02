@@ -12,17 +12,17 @@
         android:layout_height="wrap_content"
         android:text="@string/title_suryacast"
         android:textColor="@color/accent_cyan"
-        android:textSize="24sp"
+        android:textSize="26sp"
         android:textStyle="bold"
-        android:layout_marginTop="16dp" />
+        android:layout_marginTop="20dp" />
 
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="Commercial 4K 120 FPS Android Mirroring"
+        android:text="Commercial 4K 120 FPS Android Screen Mirroring"
         android:textColor="@color/text_muted"
-        android:textSize="14sp"
-        android:layout_marginBottom="32dp" />
+        android:textSize="13sp"
+        android:layout_marginBottom="36dp" />
 
     <!-- Status Card -->
     <LinearLayout
@@ -30,8 +30,8 @@
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:background="@color/card_bg"
-        android:padding="16dp"
-        android:layout_marginBottom="24dp">
+        android:padding="20dp"
+        android:layout_marginBottom="32dp">
 
         <TextView
             android:layout_width="wrap_content"
@@ -48,7 +48,7 @@
             android:textColor="@color/text_light"
             android:textSize="16sp"
             android:textStyle="bold"
-            android:layout_marginTop="4dp" />
+            android:layout_marginTop="6dp" />
 
         <ProgressBar
             android:id="@+id/progressBar"
@@ -57,36 +57,38 @@
             android:layout_height="4dp"
             android:indeterminate="true"
             android:visibility="gone"
-            android:layout_marginTop="12dp" />
+            android:layout_marginTop="14dp" />
     </LinearLayout>
 
-    <!-- Action Buttons -->
-    <Button
-        android:id="@+id/btnFindPc"
-        android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:text="@string/find_pc"
-        android:backgroundTint="@color/primary_blue"
-        android:textColor="@android:color/white"
-        android:textSize="16sp"
-        android:layout_marginBottom="16dp" />
-
+    <!-- Start / Stop Mirroring Button -->
     <Button
         android:id="@+id/btnStartCapture"
         android:layout_width="match_parent"
-        android:layout_height="52dp"
+        android:layout_height="56dp"
         android:text="@string/start_capture"
         android:backgroundTint="@color/accent_green"
         android:textColor="@android:color/white"
-        android:textSize="16sp"
+        android:textSize="17sp"
+        android:textStyle="bold"
         android:enabled="true"
-        android:layout_marginBottom="24dp" />
+        android:layout_marginBottom="16dp" />
+
+    <!-- Auto-Discovery Re-check Button -->
+    <Button
+        android:id="@+id/btnFindPc"
+        android:layout_width="match_parent"
+        android:layout_height="50dp"
+        android:text="🔍 Reconnect to PC"
+        android:backgroundTint="@color/primary_blue"
+        android:textColor="@android:color/white"
+        android:textSize="15sp"
+        android:layout_marginBottom="32dp" />
 
     <!-- Info Box -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="ℹ️ Automatic Zero-Config Discovery: When USB is connected with USB Debugging enabled, it connects immediately via 127.0.0.1. Over Wi-Fi, it scans your local network automatically."
+        android:text="⚡ Zero-Config: When connected via USB with USB Debugging enabled, connects automatically at 0ms latency. Over Wi-Fi, it automatically connects to your PC on the local network."
         android:textColor="@color/text_muted"
         android:textSize="12sp"
         android:lineSpacingExtra="4dp" />

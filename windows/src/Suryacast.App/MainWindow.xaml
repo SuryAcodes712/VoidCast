@@ -191,7 +191,7 @@
                         <Separator Background="#262C3A" Margin="0,0,0,16"/>
 
                         <TextBlock Text="Streaming Quality Preset" FontSize="15" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,0,10"/>
-                        <ComboBox x:Name="CmbPreset" SelectedIndex="3" Height="34" Margin="0,0,0,10" Background="#1E293B" Foreground="#000000" FontSize="12">
+                        <ComboBox x:Name="CmbPreset" SelectedIndex="0" Height="34" Margin="0,0,0,10" Background="#1E293B" Foreground="#000000" FontSize="12">
                             <ComboBoxItem Content="1080p @ 60 FPS (H.264 Balanced)"/>
                             <ComboBoxItem Content="1440p @ 60 FPS (H.264 / HEVC)"/>
                             <ComboBoxItem Content="4K UHD @ 60 FPS (HEVC High Bitrate)"/>

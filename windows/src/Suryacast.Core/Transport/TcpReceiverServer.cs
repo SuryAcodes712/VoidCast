@@ -40,6 +40,13 @@ namespace Suryacast.Core.Transport
 
             _cts = new CancellationTokenSource();
             _listener = new TcpListener(_ipAddress, _port);
+            try
+            {
+                _listener.Server.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, true);
+                _listener.ExclusiveAddressUse = false;
+            }
+            catch {}
+
             _listener.Start();
             IsRunning = true;
 
@@ -61,6 +68,9 @@ namespace Suryacast.Core.Transport
             }
             catch {}
 
+            _currentClient = null;
+            _currentStream = null;
+
             try
             {
                 _listener?.Stop();
@@ -68,7 +78,6 @@ namespace Suryacast.Core.Transport
             catch {}
 
             Metrics.Reset();
-            OnClientDisconnected?.Invoke();
         }
 
         private async Task AcceptLoopAsync(CancellationToken token)
@@ -79,7 +88,7 @@ namespace Suryacast.Core.Transport
                 {
                     var client = await _listener.AcceptTcpClientAsync(token);
                     client.NoDelay = true; // Disable Nagle's algorithm for sub-10ms latency
-                    client.ReceiveBufferSize = 4 * 1024 * 1024; // 4MB socket buffer for 4K video frames
+                    client.ReceiveBufferSize = 512 * 1024; // 512KB low-latency socket buffer (prevents bufferbloat delay accumulation)
 
                     _currentClient = client;
                     _currentStream = client.GetStream();
@@ -132,7 +141,7 @@ namespace Suryacast.Core.Transport
                         break;
                     }
 
-                    byte[] framePayload = new byte[header.PayloadLength];
+                    byte[] framePayload = new byte[header.PayloadLength + 64];
                     Buffer.BlockCopy(payloadBuffer, 0, framePayload, 0, header.PayloadLength);
 
                     Metrics.RecordFrame(header.Type, header.PayloadLength, header.PtsTimestamp);
@@ -156,7 +165,10 @@ namespace Suryacast.Core.Transport
                 {
                     _currentClient = null;
                     _currentStream = null;
-                    OnClientDisconnected?.Invoke();
+                    if (IsRunning)
+                    {
+                        OnClientDisconnected?.Invoke();
+                    }
                 }
             }
         }

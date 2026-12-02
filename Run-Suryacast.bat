@@ -7,7 +7,14 @@ echo           Suryacast 4K - Ultra-Fast Mirroring Launcher
 echo ======================================================================
 echo.
 
-:: Locate Suryacast.exe
+:: Locate Suryacast
+if exist "%~dp0Suryacast.dll" (
+    echo [*] Found PC App: "%~dp0Suryacast.dll"
+    echo [*] Launching Suryacast 4K PC Receiver...
+    start "" dotnet "%~dp0Suryacast.dll"
+    goto :started
+)
+
 set "PC_EXE="
 if exist "%~dp0Suryacast.exe" set "PC_EXE=%~dp0Suryacast.exe"
 if not defined PC_EXE if exist "%~dp0release\Suryacast.exe" set "PC_EXE=%~dp0release\Suryacast.exe"
@@ -26,6 +33,8 @@ if not defined PC_EXE (
 echo [*] Found PC App: "%PC_EXE%"
 echo [*] Launching Suryacast 4K PC Receiver...
 start "" "%PC_EXE%"
+
+:started
 
 echo.
 echo ======================================================================

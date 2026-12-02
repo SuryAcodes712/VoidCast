@@ -163,7 +163,9 @@ namespace Suryacast.Core.Adb
             return null;
         }
 
-        public async Task<bool> DeployOrUpdateCompanionAsync(IProgress<string>? progress = null)
+        private string? _lastConfiguredSerial = null;
+
+        public async Task<bool> DeployOrUpdateCompanionAsync(IProgress<string>? progress = null, bool force = false)
         {
             string? adb = FindAdbPath();
             if (string.IsNullOrEmpty(adb))
@@ -179,6 +181,8 @@ namespace Suryacast.Core.Adb
             AdbDeviceInfo? readyDevice = devices.Find(d => d.IsReady);
             if (readyDevice == null)
             {
+                _lastConfiguredSerial = null;
+
                 // Check if any device is unauthorized
                 var unauthorized = devices.Find(d => string.Equals(d.State, "unauthorized", StringComparison.OrdinalIgnoreCase));
                 if (unauthorized != null)
@@ -213,23 +217,24 @@ namespace Suryacast.Core.Adb
             var (_, pmOutput, _) = await RunAdbCommandAsync($"-s {serial} shell pm list packages {PACKAGE_NAME}");
             bool isInstalled = AdbParser.IsPackageInstalled(pmOutput, PACKAGE_NAME);
 
-            string currentHash = ComputeFileSha256(apkPath);
-            string hashMarkerPath = Path.Combine(Path.GetDirectoryName(apkPath)!, $".installed_hash_{serial}.txt");
-            string lastInstalledHash = File.Exists(hashMarkerPath) ? (await File.ReadAllTextAsync(hashMarkerPath)).Trim() : string.Empty;
-
-            bool shouldInstall = AdbParser.ShouldInstall(isInstalled, currentHash, lastInstalledHash);
+            bool shouldInstall = !isInstalled || force;
 
             if (shouldInstall)
             {
-                string action = isInstalled ? "Updating existing companion app" : "Installing companion app";
-                progress?.Report($"{action} (without uninstalling)...");
+                if (string.IsNullOrEmpty(apkPath) || !File.Exists(apkPath))
+                {
+                    progress?.Report("Companion APK not found. Please build the Android app first.");
+                    return false;
+                }
+
+                string action = isInstalled ? "Updating companion app" : "Installing companion app";
+                progress?.Report($"{action}...");
 
                 // -r: reinstall existing keeping data, -d: allow version downgrade if needed
                 var (installCode, installOut, installErr) = await RunAdbCommandAsync($"-s {serial} install -r -d \"{apkPath}\"");
                 if (installCode == 0 && (installOut.Contains("Success") || !installErr.Contains("Failure")))
                 {
                     progress?.Report("Companion app installed successfully!");
-                    try { await File.WriteAllTextAsync(hashMarkerPath, currentHash); } catch {}
                 }
                 else
                 {
@@ -238,23 +243,50 @@ namespace Suryacast.Core.Adb
             }
             else
             {
-                progress?.Report("Companion app is already up to date. Skipping re-installation!");
+                progress?.Report("Companion app is already installed on phone. Preparing connection...");
             }
 
-            // Setup high speed tunnels
+            // Setup high speed tunnel (Phone -> PC)
             progress?.Report("Configuring 0ms USB tunnel (port 8888)...");
-            await RunAdbCommandAsync($"-s {serial} forward tcp:8888 tcp:8888");
+            await RunAdbCommandAsync($"-s {serial} forward --remove-all");
+            await RunAdbCommandAsync($"-s {serial} reverse --remove-all");
             await RunAdbCommandAsync($"-s {serial} reverse tcp:8888 tcp:8888");
 
-            // Grant screen capture / notification permissions
-            await RunAdbCommandAsync($"-s {serial} shell appops set {PACKAGE_NAME} PROJECT_MEDIA allow");
+            // Grant permissions & wake phone display
+            await RunAdbCommandAsync($"-s {serial} shell appops set {PACKAGE_NAME} PROJECT_MEDIA default");
             await RunAdbCommandAsync($"-s {serial} shell pm grant {PACKAGE_NAME} android.permission.RECORD_AUDIO");
             await RunAdbCommandAsync($"-s {serial} shell pm grant {PACKAGE_NAME} android.permission.POST_NOTIFICATIONS");
+            await RunAdbCommandAsync($"-s {serial} shell input keyevent KEYCODE_WAKEUP");
 
             // Launch the app
-            progress?.Report("Launching Suryacast Companion on phone...");
-            await RunAdbCommandAsync($"-s {serial} shell am start -n {ACTIVITY_NAME}");
+            progress?.Report("Opening Suryacast Companion on phone...");
+            await RunAdbCommandAsync($"-s {serial} shell am start -n {ACTIVITY_NAME} --ez extra_auto_prompt true");
             progress?.Report("Ready! Suryacast Companion is running on your phone.");
+
+            _lastConfiguredSerial = serial;
+            return true;
+        }
+
+        public async Task<bool> PromptPhoneToStartCaptureAsync()
+        {
+            string? adb = FindAdbPath();
+            if (string.IsNullOrEmpty(adb)) return false;
+
+            var (code, devicesOutput, _) = await RunAdbCommandAsync("devices");
+            var devices = AdbParser.ParseDeviceList(devicesOutput);
+            var readyDevice = devices.Find(d => d.IsReady);
+            if (readyDevice == null) return false;
+
+            string serial = readyDevice.Serial;
+
+            // Ensure reverse tunnel is configured
+            await RunAdbCommandAsync($"-s {serial} reverse tcp:8888 tcp:8888");
+
+            // Wake up phone screen if display is off
+            await RunAdbCommandAsync($"-s {serial} shell input keyevent KEYCODE_WAKEUP");
+
+            // Launch companion app with auto-prompt extra so it immediately asks the user to start screen cast
+            await RunAdbCommandAsync($"-s {serial} shell am start -n {ACTIVITY_NAME} --ez extra_auto_prompt true");
 
             return true;
         }

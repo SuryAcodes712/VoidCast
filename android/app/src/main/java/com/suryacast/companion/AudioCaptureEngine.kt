@@ -10,7 +10,9 @@ import android.os.Build
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
-class AudioCaptureEngine {
+class AudioCaptureEngine(
+    private val onStreamError: ((String) -> Unit)? = null
+) {
 
     companion object {
         const val SAMPLE_RATE = 48000
@@ -64,9 +66,13 @@ class AudioCaptureEngine {
         isRecording.set(true)
 
         workerThread = Thread({
-            val audioBuffer = ByteArray(bufferSize)
+            // 20ms chunk size for 48kHz 16-bit stereo PCM: 48000 * 2 channels * 2 bytes * 0.02s = 3840 bytes
+            // Universal standard for real-time audio; halves socket packet overhead vs 10ms
+            val lowLatencyChunkSize = 3840
+            val audioBuffer = ByteArray(lowLatencyChunkSize)
+
             while (isRecording.get()) {
-                val bytesRead = record.read(audioBuffer, 0, audioBuffer.size)
+                val bytesRead = record.read(audioBuffer, 0, lowLatencyChunkSize)
                 if (bytesRead > 0) {
                     val pts = System.currentTimeMillis()
                     try {
@@ -76,12 +82,15 @@ class AudioCaptureEngine {
                             outputStream.flush()
                         }
                     } catch (e: Exception) {
+                        onStreamError?.invoke("Audio connection lost")
                         break
                     }
+                } else {
+                    try { Thread.sleep(10) } catch (_: Exception) {}
                 }
             }
         }, "Suryacast-AudioCapture").apply {
-            priority = Thread.NORM_PRIORITY + 1
+            priority = Thread.NORM_PRIORITY
             start()
         }
     }

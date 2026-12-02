@@ -177,7 +177,8 @@ if "!NEED_INSTALL!"=="1" (
 
 echo.
 echo [*] Setting up zero-latency USB tunnel [port 8888]...
-"%ADB%" -s %SERIAL% forward tcp:8888 tcp:8888 >nul 2>&1
+"%ADB%" -s %SERIAL% reverse --remove-all >nul 2>&1
+"%ADB%" -s %SERIAL% forward --remove-all >nul 2>&1
 "%ADB%" -s %SERIAL% reverse tcp:8888 tcp:8888 >nul 2>&1
 
 echo [*] Granting screen recording permissions...
