@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using Suryacast.Core.Protocol;
 
 namespace Suryacast.Core.Adb
 {
@@ -22,7 +23,7 @@ namespace Suryacast.Core.Adb
             _customApkPath = customApkPath;
         }
 
-        public string? FindAdbPath()
+        public virtual string? FindAdbPath()
         {
             if (!string.IsNullOrEmpty(_customAdbPath) && File.Exists(_customAdbPath))
                 return _customAdbPath;
@@ -85,7 +86,7 @@ namespace Suryacast.Core.Adb
             return null;
         }
 
-        public async Task<(int ExitCode, string Output, string Error)> RunAdbCommandAsync(string arguments)
+        public virtual async Task<(int ExitCode, string Output, string Error)> RunAdbCommandAsync(string arguments)
         {
             string adb = FindAdbPath() ?? "adb";
             var psi = new ProcessStartInfo
@@ -165,6 +166,40 @@ namespace Suryacast.Core.Adb
 
         private string? _lastConfiguredSerial = null;
 
+        /// <summary>
+        /// Silently checks for an authorized USB-debugging ADB device and configures it when present.
+        /// Returns false quietly (without emitting error notices) when USB Debugging is off or unauthorized.
+        /// </summary>
+        public async Task<bool> CheckAndConfigureIfUsbDebuggingPresentAsync(IProgress<string>? progress = null, bool force = false)
+        {
+            string? adb = FindAdbPath();
+            if (string.IsNullOrEmpty(adb))
+                return false;
+
+            string devicesOutput;
+            try
+            {
+                var (code, output, _) = await RunAdbCommandAsync("devices");
+                if (code != 0)
+                    return false;
+                devicesOutput = output;
+            }
+            catch
+            {
+                return false;
+            }
+
+            var devices = AdbParser.ParseDeviceList(devicesOutput);
+            AdbDeviceInfo? readyDevice = devices.Find(d => d.IsReady);
+            if (readyDevice == null)
+            {
+                _lastConfiguredSerial = null;
+                return false;
+            }
+
+            return await ConfigureReadyDeviceAsync(readyDevice.Serial, progress, force);
+        }
+
         public async Task<bool> DeployOrUpdateCompanionAsync(IProgress<string>? progress = null, bool force = false)
         {
             string? adb = FindAdbPath();
@@ -203,7 +238,11 @@ namespace Suryacast.Core.Adb
                 return false;
             }
 
-            string serial = readyDevice.Serial;
+            return await ConfigureReadyDeviceAsync(readyDevice.Serial, progress, force);
+        }
+
+        private async Task<bool> ConfigureReadyDeviceAsync(string serial, IProgress<string>? progress, bool force)
+        {
             progress?.Report($"Device detected: {serial}");
 
             string? apkPath = FindApkPath();
@@ -221,12 +260,6 @@ namespace Suryacast.Core.Adb
 
             if (shouldInstall)
             {
-                if (string.IsNullOrEmpty(apkPath) || !File.Exists(apkPath))
-                {
-                    progress?.Report("Companion APK not found. Please build the Android app first.");
-                    return false;
-                }
-
                 string action = isInstalled ? "Updating companion app" : "Installing companion app";
                 progress?.Report($"{action}...");
 
@@ -247,10 +280,11 @@ namespace Suryacast.Core.Adb
             }
 
             // Setup high speed tunnel (Phone -> PC)
-            progress?.Report("Configuring 0ms USB tunnel (port 8888)...");
+            progress?.Report($"Configuring 0ms USB tunnel (ports {ProtocolConstants.DEFAULT_PORT}/{ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT})...");
             await RunAdbCommandAsync($"-s {serial} forward --remove-all");
             await RunAdbCommandAsync($"-s {serial} reverse --remove-all");
-            await RunAdbCommandAsync($"-s {serial} reverse tcp:8888 tcp:8888");
+            await RunAdbCommandAsync($"-s {serial} reverse tcp:{ProtocolConstants.DEFAULT_PORT} tcp:{ProtocolConstants.DEFAULT_PORT}");
+            await RunAdbCommandAsync($"-s {serial} reverse tcp:{ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT} tcp:{ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT}");
 
             // Grant permissions & wake phone display
             await RunAdbCommandAsync($"-s {serial} shell appops set {PACKAGE_NAME} PROJECT_MEDIA default");
@@ -279,8 +313,9 @@ namespace Suryacast.Core.Adb
 
             string serial = readyDevice.Serial;
 
-            // Ensure reverse tunnel is configured
-            await RunAdbCommandAsync($"-s {serial} reverse tcp:8888 tcp:8888");
+            // Ensure reverse tunnels are configured
+            await RunAdbCommandAsync($"-s {serial} reverse tcp:{ProtocolConstants.DEFAULT_PORT} tcp:{ProtocolConstants.DEFAULT_PORT}");
+            await RunAdbCommandAsync($"-s {serial} reverse tcp:{ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT} tcp:{ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT}");
 
             // Wake up phone screen if display is off
             await RunAdbCommandAsync($"-s {serial} shell input keyevent KEYCODE_WAKEUP");
