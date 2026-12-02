@@ -435,39 +435,47 @@ namespace Suryacast.App.Rendering
                 return false;
             }
 
-            if (D3d11Interop.GetDeviceRemovedReason(_d3d11Device) < 0)
+            try
             {
+                if (D3d11Interop.GetDeviceRemovedReason(_d3d11Device) < 0)
+                {
+                    return false;
+                }
+
+                if (D3d11Interop.D3d9DeviceCheckDeviceState(_d3d9Device, IntPtr.Zero) < 0)
+                {
+                    return false;
+                }
+
+                if (!EnsureRenderResources(frame.Width, frame.Height, frame.PixelFormat))
+                {
+                    return false;
+                }
+
+                if (!UploadYuvPlanes(frame))
+                {
+                    return false;
+                }
+
+                if (!UpdateConstants(frame))
+                {
+                    return false;
+                }
+
+                DrawFullscreenYuvPass(frame.Width, frame.Height, frame.PixelFormat);
+
+                if (!PresentD3DImage(frame.Width, frame.Height, out frontBufferUnavailableOnly))
+                {
+                    return false;
+                }
+
+                return true;
+            }
+            catch
+            {
+                frontBufferUnavailableOnly = false;
                 return false;
             }
-
-            if (D3d11Interop.D3d9DeviceCheckDeviceState(_d3d9Device, IntPtr.Zero) < 0)
-            {
-                return false;
-            }
-
-            if (!EnsureRenderResources(frame.Width, frame.Height, frame.PixelFormat))
-            {
-                return false;
-            }
-
-            if (!UploadYuvPlanes(frame))
-            {
-                return false;
-            }
-
-            if (!UpdateConstants(frame))
-            {
-                return false;
-            }
-
-            DrawFullscreenYuvPass(frame.Width, frame.Height, frame.PixelFormat);
-
-            if (!PresentD3DImage(frame.Width, frame.Height, out frontBufferUnavailableOnly))
-            {
-                return false;
-            }
-
-            return true;
         }
 
         private bool EnsureRenderResources(int width, int height, YuvPixelFormat pixelFormat)
@@ -842,36 +850,44 @@ namespace Suryacast.App.Rendering
                 return false;
             }
 
-            _d3dImage.Lock();
             try
             {
-                if (_d3dImage.PixelWidth != width || _d3dImage.PixelHeight != height)
+                _d3dImage.Lock();
+                try
                 {
-                    _d3dImage.SetBackBuffer(
-                        D3DResourceType.IDirect3DSurface9,
-                        (IntPtr)_d3d9Surface,
-                        enableSoftwareFallback: true);
+                    if (_d3dImage.PixelWidth != width || _d3dImage.PixelHeight != height)
+                    {
+                        _d3dImage.SetBackBuffer(
+                            D3DResourceType.IDirect3DSurface9,
+                            (IntPtr)_d3d9Surface,
+                            enableSoftwareFallback: true);
+                    }
+
+                    if (_d3dImage.PixelWidth != width || _d3dImage.PixelHeight != height)
+                    {
+                        frontBufferUnavailableOnly = !_d3dImage.IsFrontBufferAvailable;
+                        return false;
+                    }
+
+                    _d3dImage.AddDirtyRect(new Int32Rect(0, 0, width, height));
+                }
+                finally
+                {
+                    _d3dImage.Unlock();
                 }
 
-                if (_d3dImage.PixelWidth != width || _d3dImage.PixelHeight != height)
+                if (!ReferenceEquals(_targetImage.Source, _d3dImage))
                 {
-                    frontBufferUnavailableOnly = !_d3dImage.IsFrontBufferAvailable;
-                    return false;
+                    _targetImage.Source = _d3dImage;
                 }
 
-                _d3dImage.AddDirtyRect(new Int32Rect(0, 0, width, height));
+                return true;
             }
-            finally
+            catch
             {
-                _d3dImage.Unlock();
+                frontBufferUnavailableOnly = false;
+                return false;
             }
-
-            if (!ReferenceEquals(_targetImage.Source, _d3dImage))
-            {
-                _targetImage.Source = _d3dImage;
-            }
-
-            return true;
         }
 
         private void RenderFrameSoftware(DecodedYuvFrame frame)
