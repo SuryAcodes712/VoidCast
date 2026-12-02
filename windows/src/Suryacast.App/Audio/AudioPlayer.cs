@@ -1,4 +1,5 @@
 using System;
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using Suryacast.Core.Audio;
 
@@ -6,7 +7,7 @@ namespace Suryacast.App.Audio
 {
     public class AudioPlayer : IDisposable
     {
-        private WaveOutEvent? _waveOut;
+        private IWavePlayer? _waveOut;
         private BufferedWaveProvider? _waveProvider;
         private readonly object _lock = new object();
         private readonly byte[] _trimDiscardBuffer = new byte[4096];
@@ -15,26 +16,45 @@ namespace Suryacast.App.Audio
 
         public AudioPlayer()
         {
+            var waveFormat = new WaveFormat(
+                AudioBufferPolicy.SampleRate,
+                AudioBufferPolicy.BitsPerSample,
+                AudioBufferPolicy.Channels);
+
+            _waveProvider = new BufferedWaveProvider(waveFormat)
+            {
+                BufferDuration = TimeSpan.FromMilliseconds(AudioBufferPolicy.BufferDurationMs),
+                DiscardOnBufferOverflow = true
+            };
+
+            // Prefer native event-driven WASAPI shared mode for jitter-free, low-latency game audio;
+            // fall back cleanly to WaveOutEvent if WASAPI fails on virtual/RDP endpoints.
             try
             {
-                var waveFormat = new WaveFormat(
-                    AudioBufferPolicy.SampleRate,
-                    AudioBufferPolicy.BitsPerSample,
-                    AudioBufferPolicy.Channels);
+                var wasapi = new WasapiOut(
+                    AudioClientShareMode.Shared,
+                    useEventSync: true,
+                    latency: AudioBufferPolicy.DesiredLatencyMs);
+                wasapi.Init(_waveProvider);
+                wasapi.Play();
+                _waveOut = wasapi;
+                return;
+            }
+            catch
+            {
+                _waveOut = null;
+            }
 
-                _waveProvider = new BufferedWaveProvider(waveFormat)
-                {
-                    BufferDuration = TimeSpan.FromMilliseconds(AudioBufferPolicy.BufferDurationMs),
-                    DiscardOnBufferOverflow = true
-                };
-
-                _waveOut = new WaveOutEvent
+            try
+            {
+                var waveOut = new WaveOutEvent
                 {
                     DesiredLatency = AudioBufferPolicy.DesiredLatencyMs,
                     NumberOfBuffers = 3
                 };
-                _waveOut.Init(_waveProvider);
-                _waveOut.Play();
+                waveOut.Init(_waveProvider);
+                waveOut.Play();
+                _waveOut = waveOut;
             }
             catch { }
         }
@@ -61,12 +81,19 @@ namespace Suryacast.App.Audio
                         return;
                     }
 
-                    // Smooth adaptive drift trimming: when backlog exceeds 90 ms, drain oldest
-                    // 4-byte-aligned frames down toward ~45 ms instead of wiping the buffer.
+                    // Smooth adaptive drift trimming: only drain if backlog exceeds 140 ms,
+                    // clamping against live BufferedBytes and applying a 4 ms soft fade-in to prevent clicks.
                     int bytesToTrim = AudioBufferPolicy.CalculateBytesToTrim(_waveProvider.BufferedBytes);
+                    bool didTrim = false;
                     while (bytesToTrim > 0)
                     {
-                        int chunk = Math.Min(bytesToTrim, _trimDiscardBuffer.Length);
+                        int available = AudioBufferPolicy.AlignToFrame(_waveProvider.BufferedBytes);
+                        if (available <= 0)
+                        {
+                            break;
+                        }
+
+                        int chunk = Math.Min(bytesToTrim, Math.Min(_trimDiscardBuffer.Length, available));
                         chunk = AudioBufferPolicy.AlignToFrame(chunk);
                         if (chunk <= 0)
                         {
@@ -79,7 +106,13 @@ namespace Suryacast.App.Audio
                             break;
                         }
 
+                        didTrim = true;
                         bytesToTrim -= read;
+                    }
+
+                    if (didTrim)
+                    {
+                        AudioBufferPolicy.ApplySoftFadeIn(data, alignedLength);
                     }
 
                     _waveProvider.AddSamples(data, 0, alignedLength);

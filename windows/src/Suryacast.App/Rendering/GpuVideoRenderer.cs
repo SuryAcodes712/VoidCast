@@ -852,10 +852,11 @@ namespace Suryacast.App.Rendering
 
             try
             {
+                bool resolutionChanged = _d3dImage.PixelWidth != width || _d3dImage.PixelHeight != height;
                 _d3dImage.Lock();
                 try
                 {
-                    if (_d3dImage.PixelWidth != width || _d3dImage.PixelHeight != height)
+                    if (resolutionChanged)
                     {
                         _d3dImage.SetBackBuffer(
                             D3DResourceType.IDirect3DSurface9,
@@ -880,6 +881,10 @@ namespace Suryacast.App.Rendering
                 {
                     _targetImage.Source = _d3dImage;
                 }
+                if (resolutionChanged)
+                {
+                    _targetImage.InvalidateMeasure();
+                }
 
                 return true;
             }
@@ -892,9 +897,11 @@ namespace Suryacast.App.Rendering
 
         private void RenderFrameSoftware(DecodedYuvFrame frame)
         {
-            if (_fallbackBitmap == null ||
+            bool sizeChanged = _fallbackBitmap == null ||
                 _fallbackBitmap.PixelWidth != frame.Width ||
-                _fallbackBitmap.PixelHeight != frame.Height)
+                _fallbackBitmap.PixelHeight != frame.Height;
+
+            if (sizeChanged)
             {
                 _fallbackBitmap = new WriteableBitmap(
                     frame.Width,
@@ -908,6 +915,10 @@ namespace Suryacast.App.Rendering
             if (!ReferenceEquals(_targetImage.Source, _fallbackBitmap))
             {
                 _targetImage.Source = _fallbackBitmap;
+            }
+            if (sizeChanged)
+            {
+                _targetImage.InvalidateMeasure();
             }
 
             _fallbackBitmap.Lock();

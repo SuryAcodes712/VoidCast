@@ -24,7 +24,7 @@ class AudioCaptureEngine(
         const val CHANNEL_COUNT = 2
         const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_STEREO
         const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-        const val AAC_BITRATE_BPS = 128_000
+        const val AAC_BITRATE_BPS = 256_000
         const val ADTS_HEADER_SIZE = 7
         const val ADTS_FREQ_IDX_48000 = 3
         const val AAC_PROFILE_LC = MediaCodecInfo.CodecProfileLevel.AACObjectLC
@@ -139,6 +139,9 @@ class AudioCaptureEngine(
         isRecording.set(true)
 
         workerThread = Thread({
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (_: Throwable) {}
             // 1024 samples * 2 channels * 2 bytes = 4096 bytes (~21.3ms per AAC frame)
             val pcmFrameBytes = 4096
             val pcmBuffer = ByteArray(pcmFrameBytes)
@@ -213,12 +216,14 @@ class AudioCaptureEngine(
         bufferInfo: MediaCodec.BufferInfo,
         outputStream: OutputStream
     ): Boolean {
+        var dequeueTimeoutUs = 2_000L
         while (isRecording.get()) {
             val outIndex = try {
-                codec.dequeueOutputBuffer(bufferInfo, 0)
+                codec.dequeueOutputBuffer(bufferInfo, dequeueTimeoutUs)
             } catch (_: Throwable) {
                 return false
             }
+            dequeueTimeoutUs = 0L
 
             if (outIndex < 0) {
                 break
@@ -268,14 +273,14 @@ class AudioCaptureEngine(
     fun stop() {
         isRecording.set(false)
         try {
+            audioRecord?.stop()
+        } catch (_: Exception) {}
+        try {
             workerThread?.interrupt()
             workerThread?.join(500)
         } catch (_: Exception) {}
         workerThread = null
 
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {}
         try {
             audioRecord?.release()
         } catch (_: Exception) {}

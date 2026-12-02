@@ -39,7 +39,6 @@ namespace Suryacast.App
 
         private int _selectedPresetIndex = 0;
         private volatile bool _isUsbClient = false;
-        private volatile bool _isAudioEnabled = true;
         private int _activeVideoWidth = 0;
         private int _activeVideoHeight = 0;
         private int _lastUiVideoWidth = 0;
@@ -85,7 +84,6 @@ namespace Suryacast.App
             {
                 QualityEnhanceEnabled = ChkQualityEnhance.IsChecked == true
             };
-            _isAudioEnabled = ChkEnableAudio.IsChecked == true;
             Volatile.Write(ref _selectedPresetIndex, CmbPreset.SelectedIndex);
 
             // 1. Auto-start TCP Receiver server on default ports
@@ -416,7 +414,7 @@ namespace Suryacast.App
                     break;
 
                 case ProtocolConstants.TYPE_AUDIO_AAC:
-                    if (_isAudioEnabled && header.PayloadLength > 0)
+                    if (header.PayloadLength > 0)
                     {
                         lock (_aacDecodeLock)
                         {
@@ -430,7 +428,7 @@ namespace Suryacast.App
                     break;
 
                 case ProtocolConstants.TYPE_AUDIO_DATA:
-                    if (_isAudioEnabled && header.PayloadLength > 0)
+                    if (header.PayloadLength > 0)
                     {
                         _audioPlayer.PlayPcmSamples(payload, header.PayloadLength);
                     }
@@ -439,13 +437,17 @@ namespace Suryacast.App
                 case ProtocolConstants.TYPE_CONFIG_INFO:
                     if (ProtocolSerializer.ParseConfigInfo(payload.AsSpan(0, header.PayloadLength), out var config))
                     {
+                        byte previousCodec = _currentConfig.Codec;
                         _currentConfig = config;
                         if (config.Width > 0 && config.Height > 0)
                         {
                             Volatile.Write(ref _activeVideoWidth, config.Width);
                             Volatile.Write(ref _activeVideoHeight, config.Height);
                         }
-                        _videoDecoder.Reset();
+                        if (config.Codec != 0 && previousCodec != 0 && config.Codec != previousCodec)
+                        {
+                            _videoDecoder.Reset();
+                        }
                         Dispatcher.BeginInvoke(() =>
                         {
                             TxtResolution.Text = $"{config.Width} x {config.Height}";
@@ -568,16 +570,6 @@ namespace Suryacast.App
             }
         }
 
-        private void ChkEnableAudio_Changed(object sender, RoutedEventArgs e)
-        {
-            bool enabled = ChkEnableAudio.IsChecked == true;
-            _isAudioEnabled = enabled;
-            _audioPlayer.IsEnabled = enabled;
-            if (!enabled)
-            {
-                _audioPlayer.Clear();
-            }
-        }
 
         private void BtnApplyPreset_Click(object sender, RoutedEventArgs e)
         {

@@ -204,7 +204,6 @@
 
                         <Separator Background="#262C3A" Margin="0,0,0,16"/>
 
-                        <CheckBox x:Name="ChkEnableAudio" Content="Receive Audio (AAC-LC 48kHz)" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,10" Checked="ChkEnableAudio_Changed" Unchecked="ChkEnableAudio_Changed"/>
                         <CheckBox x:Name="ChkEnableTouch" Content="Forward PC Mouse to Phone" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,18"/>
 
                         <Border Background="#0F172A" CornerRadius="6" Padding="10" BorderBrush="#1E293B" BorderThickness="1">

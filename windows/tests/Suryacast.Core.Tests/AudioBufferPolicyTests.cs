@@ -18,10 +18,10 @@ namespace Suryacast.Core.Tests
             Assert.Equal(4, AudioBufferPolicy.FrameBytes);
             Assert.Equal(192000, AudioBufferPolicy.BytesPerSecond);
 
-            Assert.Equal(35, AudioBufferPolicy.DesiredLatencyMs);
-            Assert.Equal(200, AudioBufferPolicy.BufferDurationMs);
-            Assert.Equal(90, AudioBufferPolicy.MaxBufferedMs);
-            Assert.Equal(45, AudioBufferPolicy.TargetBufferedMs);
+            Assert.Equal(40, AudioBufferPolicy.DesiredLatencyMs);
+            Assert.Equal(350, AudioBufferPolicy.BufferDurationMs);
+            Assert.Equal(140, AudioBufferPolicy.MaxBufferedMs);
+            Assert.Equal(60, AudioBufferPolicy.TargetBufferedMs);
         }
 
         [Fact]
@@ -35,9 +35,9 @@ namespace Suryacast.Core.Tests
         }
 
         [Fact]
-        public void CalculateBytesToTrim_At90MsThreshold_DropsZeroBytes()
+        public void CalculateBytesToTrim_At140MsThreshold_DropsZeroBytes()
         {
-            int bufferedBytes = BytesForMs(90);
+            int bufferedBytes = BytesForMs(140);
 
             int bytesToTrim = AudioBufferPolicy.CalculateBytesToTrim(bufferedBytes);
 
@@ -45,10 +45,10 @@ namespace Suryacast.Core.Tests
         }
 
         [Fact]
-        public void CalculateBytesToTrim_At110Ms_TrimsExcessToNear45MsWithoutWipingBuffer()
+        public void CalculateBytesToTrim_At180Ms_TrimsExcessToNear60MsWithoutWipingBuffer()
         {
-            int bufferedBytes = BytesForMs(110); // 21,120 bytes
-            int targetBytes = BytesForMs(45);    // 8,640 bytes
+            int bufferedBytes = BytesForMs(180);
+            int targetBytes = BytesForMs(60);
 
             int bytesToTrim = AudioBufferPolicy.CalculateBytesToTrim(bufferedBytes);
             int remainingBytes = bufferedBytes - bytesToTrim;
@@ -61,16 +61,41 @@ namespace Suryacast.Core.Tests
         }
 
         [Fact]
-        public void CalculateBytesToTrim_JustAbove90MsAndUnaligned_RemainsFrameAlignedAndPreservesTarget()
+        public void CalculateBytesToTrim_JustAbove140MsAndUnaligned_RemainsFrameAlignedAndPreservesTarget()
         {
-            int bufferedBytes = BytesForMs(110) + 3; // 21,123 bytes (not 4-byte aligned)
+            int bufferedBytes = BytesForMs(160) + 3;
 
             int bytesToTrim = AudioBufferPolicy.CalculateBytesToTrim(bufferedBytes);
             int remainingBytes = bufferedBytes - bytesToTrim;
 
             Assert.True(bytesToTrim > 0);
             Assert.Equal(0, bytesToTrim % AudioBufferPolicy.FrameBytes);
-            Assert.InRange(remainingBytes, BytesForMs(45), BytesForMs(45) + AudioBufferPolicy.FrameBytes - 1);
+            Assert.InRange(remainingBytes, BytesForMs(60), BytesForMs(60) + AudioBufferPolicy.FrameBytes - 1);
+        }
+
+        [Fact]
+        public void ApplySoftFadeIn_RampsFirstFramesFromZeroWithoutAlteringTail()
+        {
+            byte[] pcm = new byte[400];
+            for (int f = 0; f < 100; f++)
+            {
+                short val = 10000;
+                int idx = f * 4;
+                pcm[idx] = (byte)val;
+                pcm[idx + 1] = (byte)(val >> 8);
+                pcm[idx + 2] = (byte)val;
+                pcm[idx + 3] = (byte)(val >> 8);
+            }
+
+            AudioBufferPolicy.ApplySoftFadeIn(pcm, pcm.Length, fadeFrames: 10);
+
+            short firstSample = (short)(pcm[0] | (pcm[1] << 8));
+            short midSample = (short)(pcm[5 * 4] | (pcm[5 * 4 + 1] << 8));
+            short tailSample = (short)(pcm[20 * 4] | (pcm[20 * 4 + 1] << 8));
+
+            Assert.Equal(0, firstSample);
+            Assert.Equal(5000, midSample);
+            Assert.Equal(10000, tailSample);
         }
 
         [Theory]

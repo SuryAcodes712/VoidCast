@@ -14,10 +14,46 @@ namespace Suryacast.Core.Audio
         public const int FrameBytes = (BitsPerSample / 8) * Channels; // 4 bytes per stereo S16 frame
         public const int BytesPerSecond = SampleRate * FrameBytes;    // 192,000 bytes/sec
 
-        public const int DesiredLatencyMs = 35;
-        public const int BufferDurationMs = 200;
-        public const int MaxBufferedMs = 90;
-        public const int TargetBufferedMs = 45;
+        public const int DesiredLatencyMs = 40;
+        public const int BufferDurationMs = 350;
+        public const int MaxBufferedMs = 140;
+        public const int TargetBufferedMs = 60;
+
+        /// <summary>
+        /// Applies a short linear ramp-in to the start of a stereo 16-bit PCM chunk
+        /// so any jitter-trim splice cannot introduce an audible click or pop.
+        /// </summary>
+        public static void ApplySoftFadeIn(byte[] pcm, int length, int fadeFrames = 192)
+        {
+            if (pcm == null || length < FrameBytes || fadeFrames <= 0)
+            {
+                return;
+            }
+
+            int totalFrames = Math.Min(length, pcm.Length) / FrameBytes;
+            int count = Math.Min(fadeFrames, totalFrames);
+            if (count <= 0)
+            {
+                return;
+            }
+
+            for (int f = 0; f < count; f++)
+            {
+                float gain = f / (float)count;
+                int idx = f * FrameBytes;
+
+                short left = (short)(pcm[idx] | (pcm[idx + 1] << 8));
+                short right = (short)(pcm[idx + 2] | (pcm[idx + 3] << 8));
+
+                short scaledL = (short)Math.Round(left * gain);
+                short scaledR = (short)Math.Round(right * gain);
+
+                pcm[idx] = (byte)scaledL;
+                pcm[idx + 1] = (byte)(scaledL >> 8);
+                pcm[idx + 2] = (byte)scaledR;
+                pcm[idx + 3] = (byte)(scaledR >> 8);
+            }
+        }
 
         /// <summary>
         /// Rounds <paramref name="byteCount"/> down to the nearest complete PCM frame boundary.
