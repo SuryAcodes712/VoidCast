@@ -1,14 +1,18 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using FFmpeg.AutoGen;
+using Suryacast.Core.Rendering;
 
 namespace Suryacast.App.Rendering
 {
     public unsafe class VideoDecoder : IDisposable
     {
+        private const int AvCodecHwConfigMethodHwDeviceCtx = 1;
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool SetDllDirectory(string lpPathName);
 
@@ -17,23 +21,35 @@ namespace Suryacast.App.Rendering
 
         public static bool IsInitialized { get; private set; }
 
-        private class VideoPacket
+        private readonly struct VideoPacket
         {
-            public byte[] Data { get; set; } = Array.Empty<byte>();
-            public int Length { get; set; }
-            public bool IsHevc { get; set; }
+            public byte[] Data { get; }
+            public int Length { get; }
+            public bool IsHevc { get; }
+
+            public VideoPacket(byte[] data, int length, bool isHevc)
+            {
+                Data = data;
+                Length = length;
+                IsHevc = isHevc;
+            }
         }
 
+        // Unbounded ordered queue: never drop compressed H.264/HEVC packets pre-decode,
+        // because dropping inter-predicted P-frames corrupts the reference picture chain.
         private readonly BlockingCollection<VideoPacket> _decodeQueue =
-            new BlockingCollection<VideoPacket>(new ConcurrentQueue<VideoPacket>(), 2);
+            new BlockingCollection<VideoPacket>(new ConcurrentQueue<VideoPacket>());
 
         private Thread? _decodeThread;
         private volatile bool _isRunning = false;
 
         private AVCodec* _codec;
         private AVCodecContext* _codecCtx;
+        private AVBufferRef* _hwDeviceCtx;
+        private AVCodecContext_get_format? _getFormatCallback;
         private AVPacket* _packet;
         private AVFrame* _frame;
+        private AVFrame* _swStagingFrame;
         private SwsContext* _swsCtx;
 
         private byte* _convertedFrameBuffer;
@@ -45,8 +61,12 @@ namespace Suryacast.App.Rendering
         private AVCodecID _currentCodecId = AVCodecID.AV_CODEC_ID_NONE;
         private readonly object _lock = new object();
 
+        public bool IsHardwareAccelerated { get; private set; }
+
         public delegate void FrameDecodedHandler(IntPtr bgraBuffer, int width, int height, int stride);
         public event FrameDecodedHandler? OnFrameDecoded;
+        public event Action<DecodedYuvFrame>? OnYuvFrameDecoded;
+        public event Action? OnKeyframeNeeded;
 
         static VideoDecoder()
         {
@@ -104,6 +124,14 @@ namespace Suryacast.App.Rendering
                 {
                     _packet = ffmpeg.av_packet_alloc();
                     _frame = ffmpeg.av_frame_alloc();
+                    _swStagingFrame = ffmpeg.av_frame_alloc();
+                    if (_packet == null || _frame == null || _swStagingFrame == null)
+                    {
+                        FreeReusableFrames();
+                        IsInitialized = false;
+                        return;
+                    }
+
                     _isRunning = true;
                     _decodeThread = new Thread(DecodeWorkerLoop)
                     {
@@ -116,33 +144,31 @@ namespace Suryacast.App.Rendering
             }
             catch (Exception)
             {
+                FreeReusableFrames();
                 IsInitialized = false;
-                _packet = null;
-                _frame = null;
             }
         }
 
         public void FeedData(byte[] data, int length, bool isHevc)
         {
-            if (!IsInitialized || data == null || length <= 0 || !_isRunning) return;
-
-            // Pad with 64 bytes to satisfy FFmpeg SIMD over-read safety without altering packet size
-            byte[] paddedData = new byte[length + 64];
-            Buffer.BlockCopy(data, 0, paddedData, 0, length);
-
-            var packet = new VideoPacket
+            if (!IsInitialized || data == null || length <= 0 || length > data.Length || !_isRunning)
             {
-                Data = paddedData,
-                Length = length,
-                IsHevc = isHevc
-            };
-
-            // Non-blocking queue: drop stale frame if backlog exists to guarantee true 0ms latency
-            while (_decodeQueue.Count >= 2)
-            {
-                _decodeQueue.TryTake(out _);
+                return;
             }
-            _decodeQueue.TryAdd(packet);
+
+            // Pad with 64 zero bytes to satisfy FFmpeg SIMD over-read safety without altering packet size
+            byte[] paddedData = ArrayPool<byte>.Shared.Rent(length + 64);
+            Buffer.BlockCopy(data, 0, paddedData, 0, length);
+            Array.Clear(paddedData, length, 64);
+
+            try
+            {
+                _decodeQueue.Add(new VideoPacket(paddedData, length, isHevc));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is ObjectDisposedException)
+            {
+                ArrayPool<byte>.Shared.Return(paddedData);
+            }
         }
 
         public void FeedData(byte[] data, bool isHevc)
@@ -158,10 +184,28 @@ namespace Suryacast.App.Rendering
                 {
                     if (_decodeQueue.TryTake(out var packet, 50))
                     {
-                        DecodeInternal(packet.Data, packet.Length, packet.IsHevc);
+                        try
+                        {
+                            DecodeInternal(packet.Data, packet.Length, packet.IsHevc);
+                        }
+                        finally
+                        {
+                            if (packet.Data.Length > 0)
+                            {
+                                ArrayPool<byte>.Shared.Return(packet.Data);
+                            }
+                        }
                     }
                 }
-                catch {}
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (InvalidOperationException)
+                {
+                    break;
+                }
+                catch { }
             }
         }
 
@@ -195,7 +239,7 @@ namespace Suryacast.App.Rendering
                         _packet->size = 0;
                     }
                 }
-                catch {}
+                catch { }
             }
         }
 
@@ -208,11 +252,15 @@ namespace Suryacast.App.Rendering
                 _codec = ffmpeg.avcodec_find_decoder(codecId);
                 if (_codec == null) return;
 
+                if (TryInitializeD3D11HardwareCodec(_codec, codecId))
+                {
+                    return;
+                }
+
+                // Fallback: single-thread low-delay software decode eliminates frame-buffering lag
                 _codecCtx = ffmpeg.avcodec_alloc_context3(_codec);
                 if (_codecCtx == null) return;
 
-                // Ultra-low latency decoding with full precision:
-                // Single-thread decoding eliminates frame-buffering delay (0 frame lag).
                 _codecCtx->thread_count = 1;
                 _codecCtx->flags |= ffmpeg.AV_CODEC_FLAG_LOW_DELAY;
 
@@ -222,6 +270,7 @@ namespace Suryacast.App.Rendering
                     return;
                 }
 
+                IsHardwareAccelerated = false;
                 _currentCodecId = codecId;
             }
             catch
@@ -230,13 +279,112 @@ namespace Suryacast.App.Rendering
             }
         }
 
+        private bool TryInitializeD3D11HardwareCodec(AVCodec* codec, AVCodecID codecId)
+        {
+            if (!SupportsD3D11HwAccel(codec))
+            {
+                return false;
+            }
+
+            AVBufferRef* hwDeviceCtx = null;
+            if (ffmpeg.av_hwdevice_ctx_create(&hwDeviceCtx, AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA, null, null, 0) < 0 ||
+                hwDeviceCtx == null)
+            {
+                return false;
+            }
+
+            _hwDeviceCtx = hwDeviceCtx;
+            _codecCtx = ffmpeg.avcodec_alloc_context3(codec);
+            if (_codecCtx == null)
+            {
+                CleanupCodec();
+                return false;
+            }
+
+            _codecCtx->hw_device_ctx = ffmpeg.av_buffer_ref(_hwDeviceCtx);
+            if (_codecCtx->hw_device_ctx == null)
+            {
+                CleanupCodec();
+                return false;
+            }
+
+            _getFormatCallback ??= SelectD3D11PixelFormat;
+            _codecCtx->get_format = _getFormatCallback;
+            _codecCtx->flags |= ffmpeg.AV_CODEC_FLAG_LOW_DELAY;
+
+            if (ffmpeg.avcodec_open2(_codecCtx, codec, null) < 0)
+            {
+                CleanupCodec();
+                return false;
+            }
+
+            IsHardwareAccelerated = true;
+            _currentCodecId = codecId;
+            return true;
+        }
+
+        private static bool SupportsD3D11HwAccel(AVCodec* codec)
+        {
+            for (int i = 0; ; i++)
+            {
+                AVCodecHWConfig* config = ffmpeg.avcodec_get_hw_config(codec, i);
+                if (config == null)
+                {
+                    return false;
+                }
+
+                if (config->device_type == AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA &&
+                    config->pix_fmt == AVPixelFormat.AV_PIX_FMT_D3D11 &&
+                    (config->methods & AvCodecHwConfigMethodHwDeviceCtx) != 0)
+                {
+                    return true;
+                }
+            }
+        }
+
+        private static AVPixelFormat SelectD3D11PixelFormat(AVCodecContext* ctx, AVPixelFormat* pixFmts)
+        {
+            if (pixFmts == null) return AVPixelFormat.AV_PIX_FMT_NONE;
+
+            for (AVPixelFormat* p = pixFmts; *p != AVPixelFormat.AV_PIX_FMT_NONE; p++)
+            {
+                if (*p == AVPixelFormat.AV_PIX_FMT_D3D11)
+                {
+                    return AVPixelFormat.AV_PIX_FMT_D3D11;
+                }
+            }
+
+            return *pixFmts;
+        }
+
         private void DecodePacket(AVPacket* pkt)
         {
             if (_codecCtx == null || _frame == null) return;
 
             int sendRet = ffmpeg.avcodec_send_packet(_codecCtx, pkt);
-            if (sendRet < 0 && sendRet != ffmpeg.AVERROR(ffmpeg.EAGAIN)) return;
+            if (sendRet < 0 && sendRet != ffmpeg.AVERROR(ffmpeg.EAGAIN))
+            {
+                OnKeyframeNeeded?.Invoke();
+                return;
+            }
 
+            ReceiveAvailableFrames();
+
+            if (sendRet == ffmpeg.AVERROR(ffmpeg.EAGAIN))
+            {
+                int retryRet = ffmpeg.avcodec_send_packet(_codecCtx, pkt);
+                if (retryRet < 0 && retryRet != ffmpeg.AVERROR(ffmpeg.EAGAIN))
+                {
+                    OnKeyframeNeeded?.Invoke();
+                    return;
+                }
+
+                ReceiveAvailableFrames();
+            }
+        }
+
+        private void ReceiveAvailableFrames()
+        {
             while (true)
             {
                 int receiveRet = ffmpeg.avcodec_receive_frame(_codecCtx, _frame);
@@ -254,40 +402,164 @@ namespace Suryacast.App.Rendering
                     ffmpeg.av_frame_unref(_frame);
                 }
             }
-
-            if (sendRet == ffmpeg.AVERROR(ffmpeg.EAGAIN))
-            {
-                if (ffmpeg.avcodec_send_packet(_codecCtx, pkt) == 0)
-                {
-                    while (true)
-                    {
-                        int receiveRet = ffmpeg.avcodec_receive_frame(_codecCtx, _frame);
-                        if (receiveRet == ffmpeg.AVERROR(ffmpeg.EAGAIN) || receiveRet == ffmpeg.AVERROR_EOF || receiveRet < 0)
-                        {
-                            break;
-                        }
-
-                        try
-                        {
-                            ProcessDecodedFrame(_frame);
-                        }
-                        finally
-                        {
-                            ffmpeg.av_frame_unref(_frame);
-                        }
-                    }
-                }
-            }
         }
 
         private void ProcessDecodedFrame(AVFrame* frame)
         {
             int width = frame->width;
             int height = frame->height;
-            var format = (AVPixelFormat)frame->format;
-
             if (width <= 0 || height <= 0) return;
 
+            var yuvHandler = OnYuvFrameDecoded;
+            var bgraHandler = OnFrameDecoded;
+            if (yuvHandler == null && bgraHandler == null) return;
+
+            AVFrame* sourceFrame = frame;
+            bool transferredFromHw = false;
+            AVColorSpace avColorSpace = frame->colorspace;
+            AVColorRange avColorRange = frame->color_range;
+
+            if ((AVPixelFormat)frame->format == AVPixelFormat.AV_PIX_FMT_D3D11)
+            {
+                if (_swStagingFrame == null) return;
+
+                ffmpeg.av_frame_unref(_swStagingFrame);
+                if (ffmpeg.av_hwframe_transfer_data(_swStagingFrame, frame, 0) < 0)
+                {
+                    ffmpeg.av_frame_unref(_swStagingFrame);
+                    OnKeyframeNeeded?.Invoke();
+                    return;
+                }
+
+                sourceFrame = _swStagingFrame;
+                transferredFromHw = true;
+                if (avColorSpace == AVColorSpace.AVCOL_SPC_UNSPECIFIED)
+                {
+                    avColorSpace = sourceFrame->colorspace;
+                }
+                if (avColorRange == AVColorRange.AVCOL_RANGE_UNSPECIFIED)
+                {
+                    avColorRange = sourceFrame->color_range;
+                }
+            }
+
+            try
+            {
+                var swFormat = (AVPixelFormat)sourceFrame->format;
+
+                if (yuvHandler != null)
+                {
+                    EmitYuvFrame(yuvHandler, sourceFrame, width, height, swFormat, avColorSpace, avColorRange);
+                }
+
+                if (bgraHandler != null)
+                {
+                    EmitBgraFrame(bgraHandler, sourceFrame, width, height, swFormat);
+                }
+            }
+            finally
+            {
+                if (transferredFromHw)
+                {
+                    ffmpeg.av_frame_unref(_swStagingFrame);
+                }
+            }
+        }
+
+        private static void EmitYuvFrame(
+            Action<DecodedYuvFrame> handler,
+            AVFrame* sourceFrame,
+            int width,
+            int height,
+            AVPixelFormat format,
+            AVColorSpace avColorSpace,
+            AVColorRange avColorRange)
+        {
+            YuvPixelFormat pixelFormat;
+            if (format == AVPixelFormat.AV_PIX_FMT_NV12)
+            {
+                pixelFormat = YuvPixelFormat.Nv12;
+            }
+            else if (format == AVPixelFormat.AV_PIX_FMT_YUV420P || format == AVPixelFormat.AV_PIX_FMT_YUVJ420P)
+            {
+                pixelFormat = YuvPixelFormat.Yuv420P;
+            }
+            else
+            {
+                return;
+            }
+
+            YuvColorSpace colorSpace = ResolveColorSpace(avColorSpace, width, height);
+            bool isFullRange = avColorRange == AVColorRange.AVCOL_RANGE_JPEG || format == AVPixelFormat.AV_PIX_FMT_YUVJ420P;
+
+            var yuvFrame = DecodedYuvFrame.Rent(width, height, pixelFormat, colorSpace, isFullRange);
+            try
+            {
+                int chromaHeight = (height + 1) / 2;
+                CopyPlane(sourceFrame->data[0], sourceFrame->linesize[0], yuvFrame.YPlane, yuvFrame.YStride, width, height);
+
+                if (pixelFormat == YuvPixelFormat.Nv12)
+                {
+                    int uvRowBytes = ((width + 1) / 2) * 2;
+                    CopyPlane(sourceFrame->data[1], sourceFrame->linesize[1], yuvFrame.UPlane, yuvFrame.UVStride, uvRowBytes, chromaHeight);
+                }
+                else
+                {
+                    int chromaRowBytes = (width + 1) / 2;
+                    CopyPlane(sourceFrame->data[1], sourceFrame->linesize[1], yuvFrame.UPlane, yuvFrame.UVStride, chromaRowBytes, chromaHeight);
+                    CopyPlane(sourceFrame->data[2], sourceFrame->linesize[2], yuvFrame.VPlane!, yuvFrame.UVStride, chromaRowBytes, chromaHeight);
+                }
+
+                handler(yuvFrame);
+            }
+            catch
+            {
+                yuvFrame.Dispose();
+                throw;
+            }
+        }
+
+        private static YuvColorSpace ResolveColorSpace(AVColorSpace avColorSpace, int width, int height)
+        {
+            return avColorSpace switch
+            {
+                AVColorSpace.AVCOL_SPC_BT709 => YuvColorSpace.Bt709,
+                AVColorSpace.AVCOL_SPC_BT470BG or
+                AVColorSpace.AVCOL_SPC_SMPTE170M or
+                AVColorSpace.AVCOL_SPC_FCC or
+                AVColorSpace.AVCOL_SPC_SMPTE240M => YuvColorSpace.Bt601,
+                _ => (width >= 1280 || height >= 720) ? YuvColorSpace.Bt709 : YuvColorSpace.Bt601
+            };
+        }
+
+        private static void CopyPlane(byte* src, int srcStride, byte[] dst, int dstStride, int rowBytes, int rows)
+        {
+            if (src == null || rows <= 0 || rowBytes <= 0) return;
+
+            fixed (byte* pDst = dst)
+            {
+                if (srcStride == dstStride && srcStride == rowBytes)
+                {
+                    long totalBytes = (long)rowBytes * rows;
+                    Buffer.MemoryCopy(src, pDst, totalBytes, totalBytes);
+                    return;
+                }
+
+                int copyBytes = Math.Min(rowBytes, Math.Abs(srcStride));
+                for (int y = 0; y < rows; y++)
+                {
+                    Buffer.MemoryCopy(src + (long)y * srcStride, pDst + (long)y * dstStride, dstStride, copyBytes);
+                }
+            }
+        }
+
+        private void EmitBgraFrame(
+            FrameDecodedHandler handler,
+            AVFrame* sourceFrame,
+            int width,
+            int height,
+            AVPixelFormat format)
+        {
             if (_swsCtx == null || _lastWidth != width || _lastHeight != height || _lastPixelFormat != format)
             {
                 if (_swsCtx != null)
@@ -333,15 +605,26 @@ namespace Suryacast.App.Rendering
 
             ffmpeg.sws_scale(
                 _swsCtx,
-                frame->data,
-                frame->linesize,
+                sourceFrame->data,
+                sourceFrame->linesize,
                 0,
                 height,
                 dstData,
                 dstLinesize
             );
 
-            OnFrameDecoded?.Invoke((IntPtr)_convertedFrameBuffer, width, height, width * 4);
+            handler((IntPtr)_convertedFrameBuffer, width, height, width * 4);
+        }
+
+        private void DrainQueue()
+        {
+            while (_decodeQueue.TryTake(out var packet))
+            {
+                if (packet.Data.Length > 0)
+                {
+                    ArrayPool<byte>.Shared.Return(packet.Data);
+                }
+            }
         }
 
         private void CleanupCodec()
@@ -362,17 +645,58 @@ namespace Suryacast.App.Rendering
                     }
                     _codecCtx = null;
                 }
-            }
-            catch {}
 
+                if (_hwDeviceCtx != null)
+                {
+                    fixed (AVBufferRef** hw = &_hwDeviceCtx)
+                    {
+                        ffmpeg.av_buffer_unref(hw);
+                    }
+                    _hwDeviceCtx = null;
+                }
+            }
+            catch { }
+
+            IsHardwareAccelerated = false;
             _currentCodecId = AVCodecID.AV_CODEC_ID_NONE;
             _lastWidth = 0;
             _lastHeight = 0;
+            _lastPixelFormat = AVPixelFormat.AV_PIX_FMT_NONE;
+        }
+
+        private void FreeReusableFrames()
+        {
+            if (_swStagingFrame != null)
+            {
+                fixed (AVFrame** sf = &_swStagingFrame)
+                {
+                    ffmpeg.av_frame_free(sf);
+                }
+                _swStagingFrame = null;
+            }
+
+            if (_frame != null)
+            {
+                fixed (AVFrame** f = &_frame)
+                {
+                    ffmpeg.av_frame_free(f);
+                }
+                _frame = null;
+            }
+
+            if (_packet != null)
+            {
+                fixed (AVPacket** p = &_packet)
+                {
+                    ffmpeg.av_packet_free(p);
+                }
+                _packet = null;
+            }
         }
 
         public void Reset()
         {
-            while (_decodeQueue.TryTake(out _)) {}
+            DrainQueue();
             lock (_lock)
             {
                 CleanupCodec();
@@ -382,12 +706,19 @@ namespace Suryacast.App.Rendering
         public void Dispose()
         {
             _isRunning = false;
-            while (_decodeQueue.TryTake(out _)) {}
             try
             {
-                _decodeThread?.Join(300);
+                _decodeQueue.CompleteAdding();
             }
-            catch {}
+            catch { }
+
+            try
+            {
+                _decodeThread?.Join(500);
+            }
+            catch { }
+
+            DrainQueue();
 
             lock (_lock)
             {
@@ -395,23 +726,7 @@ namespace Suryacast.App.Rendering
 
                 try
                 {
-                    if (_frame != null)
-                    {
-                        fixed (AVFrame** f = &_frame)
-                        {
-                            ffmpeg.av_frame_free(f);
-                        }
-                        _frame = null;
-                    }
-
-                    if (_packet != null)
-                    {
-                        fixed (AVPacket** p = &_packet)
-                        {
-                            ffmpeg.av_packet_free(p);
-                        }
-                        _packet = null;
-                    }
+                    FreeReusableFrames();
 
                     if (_convertedFrameBuffer != null)
                     {
@@ -419,8 +734,10 @@ namespace Suryacast.App.Rendering
                         _convertedFrameBuffer = null;
                     }
                 }
-                catch {}
+                catch { }
             }
+
+            _decodeQueue.Dispose();
         }
     }
 }
