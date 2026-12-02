@@ -310,6 +310,7 @@ namespace Suryacast.App.Rendering
 
             _getFormatCallback ??= SelectD3D11PixelFormat;
             _codecCtx->get_format = _getFormatCallback;
+            _codecCtx->thread_count = 1;
             _codecCtx->flags |= ffmpeg.AV_CODEC_FLAG_LOW_DELAY;
 
             if (ffmpeg.avcodec_open2(_codecCtx, codec, null) < 0)
