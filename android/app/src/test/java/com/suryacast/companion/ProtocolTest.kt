@@ -114,4 +114,43 @@ class ProtocolTest {
         assertEquals(0.75f, touch.y, 0.001f)
         assertEquals(1.0f, touch.pressure, 0.001f)
     }
+
+    @Test
+    fun testExtended25ByteConfigInfoWithBitrateKbps() {
+        val configBytes = Protocol.serializeConfigInfo(
+            width = 3840,
+            height = 2160,
+            dpi = 440,
+            rotation = 1,
+            codec = Protocol.CODEC_HEVC,
+            fps = 120,
+            bitrateKbps = 65000
+        )
+
+        assertEquals(25, configBytes.size)
+
+        val parsed = Protocol.parseConfigInfo(configBytes)
+        assertNotNull(parsed)
+        assertEquals(3840, parsed!!.width)
+        assertEquals(2160, parsed.height)
+        assertEquals(440, parsed.dpi)
+        assertEquals(1, parsed.rotation)
+        assertEquals(Protocol.CODEC_HEVC, parsed.codec)
+        assertEquals(120, parsed.fps)
+        assertEquals(65000, parsed.bitrateKbps)
+    }
+
+    @Test
+    fun testProtocolConstantsAndPayloadBounds() {
+        assertEquals(0x06.toByte(), Protocol.TYPE_AUDIO_AAC)
+        assertEquals(0x13.toByte(), Protocol.TYPE_KEYFRAME_REQUEST)
+        assertEquals(8886, Protocol.DEFAULT_AUDIO_CONTROL_PORT)
+        assertEquals(8887, Protocol.DEFAULT_DISCOVERY_PORT)
+
+        assertTrue(Protocol.isValidPayloadLength(0))
+        assertTrue(Protocol.isValidPayloadLength(1024))
+        assertTrue(Protocol.isValidPayloadLength(Protocol.MAX_FRAME_PAYLOAD_BYTES))
+        assertFalse(Protocol.isValidPayloadLength(-1))
+        assertFalse(Protocol.isValidPayloadLength(Protocol.MAX_FRAME_PAYLOAD_BYTES + 1))
+    }
 }

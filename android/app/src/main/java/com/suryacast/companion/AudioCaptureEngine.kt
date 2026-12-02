@@ -5,9 +5,14 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Build
 import java.io.OutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioCaptureEngine(
@@ -16,83 +21,248 @@ class AudioCaptureEngine(
 
     companion object {
         const val SAMPLE_RATE = 48000
+        const val CHANNEL_COUNT = 2
         const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_STEREO
         const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+        const val AAC_BITRATE_BPS = 128_000
+        const val ADTS_HEADER_SIZE = 7
+        const val ADTS_FREQ_IDX_48000 = 3
+        const val AAC_PROFILE_LC = MediaCodecInfo.CodecProfileLevel.AACObjectLC
+
+        /**
+         * Prepends a 7-byte MPEG-4 ADTS header (protection_absent=1, AAC-LC, 48kHz, stereo)
+         * so FFmpeg's AAC decoder can decode every packet statelessly without out-of-band extradata.
+         */
+        fun writeAdtsHeader(
+            dest: ByteArray,
+            offset: Int = 0,
+            aacFrameLength: Int,
+            profile: Int = AAC_PROFILE_LC,
+            freqIdx: Int = ADTS_FREQ_IDX_48000,
+            chanCfg: Int = CHANNEL_COUNT
+        ) {
+            val packetLen = aacFrameLength + ADTS_HEADER_SIZE
+            val adtsProfile = (profile - 1) and 0x03
+            dest[offset] = 0xFF.toByte()
+            dest[offset + 1] = 0xF1.toByte()
+            dest[offset + 2] = ((adtsProfile shl 6) or ((freqIdx and 0x0F) shl 2) or ((chanCfg shr 2) and 0x01)).toByte()
+            dest[offset + 3] = (((chanCfg and 0x03) shl 6) or ((packetLen shr 11) and 0x03)).toByte()
+            dest[offset + 4] = ((packetLen and 0x7FF) shr 3).toByte()
+            dest[offset + 5] = (((packetLen and 0x07) shl 5) or 0x1F).toByte()
+            dest[offset + 6] = 0xFC.toByte()
+        }
     }
 
     private var audioRecord: AudioRecord? = null
+    private var aacCodec: MediaCodec? = null
     private val isRecording = AtomicBoolean(false)
     private var workerThread: Thread? = null
 
-    @SuppressLint("MissingPermission")
     fun startCapture(mediaProjection: MediaProjection?, outputStream: OutputStream) {
+        startAacCapture(mediaProjection, outputStream)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startAacCapture(mediaProjection: MediaProjection?, outputStream: OutputStream) {
+        if (isRecording.get()) return
+
         val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
-        val bufferSize = maxOf(minBufferSize * 2, 4096)
+        if (minBufferSize <= 0) return
+        val bufferSize = maxOf(minBufferSize * 2, 8192)
 
-        val record: AudioRecord = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
-            val playbackConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build()
+        val record: AudioRecord = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
+                val playbackConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
 
-            val audioFormat = AudioFormat.Builder()
-                .setEncoding(AUDIO_FORMAT)
-                .setSampleRate(SAMPLE_RATE)
-                .setChannelMask(CHANNEL_CONFIG)
-                .build()
+                val audioFormat = AudioFormat.Builder()
+                    .setEncoding(AUDIO_FORMAT)
+                    .setSampleRate(SAMPLE_RATE)
+                    .setChannelMask(CHANNEL_CONFIG)
+                    .build()
 
-            AudioRecord.Builder()
-                .setAudioPlaybackCaptureConfig(playbackConfig)
-                .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(bufferSize)
-                .build()
-        } else {
-            AudioRecord(
-                android.media.MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                bufferSize
-            )
+                AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(playbackConfig)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(bufferSize)
+                    .build()
+            } else {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    CHANNEL_CONFIG,
+                    AUDIO_FORMAT,
+                    bufferSize
+                )
+            }
+        } catch (_: Throwable) {
+            return
         }
 
         if (record.state != AudioRecord.STATE_INITIALIZED) {
+            try { record.release() } catch (_: Exception) {}
+            return
+        }
+
+        val codec: MediaCodec = try {
+            val format = MediaFormat.createAudioFormat(
+                MediaFormat.MIMETYPE_AUDIO_AAC,
+                SAMPLE_RATE,
+                CHANNEL_COUNT
+            ).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, AAC_PROFILE_LC)
+                setInteger(MediaFormat.KEY_BIT_RATE, AAC_BITRATE_BPS)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                start()
+            }
+        } catch (_: Throwable) {
+            try { record.release() } catch (_: Exception) {}
             return
         }
 
         audioRecord = record
-        record.startRecording()
+        aacCodec = codec
+
+        try {
+            record.startRecording()
+        } catch (_: Throwable) {
+            stop()
+            return
+        }
+
         isRecording.set(true)
 
         workerThread = Thread({
-            // 20ms chunk size for 48kHz 16-bit stereo PCM: 48000 * 2 channels * 2 bytes * 0.02s = 3840 bytes
-            // Universal standard for real-time audio; halves socket packet overhead vs 10ms
-            val lowLatencyChunkSize = 3840
-            val audioBuffer = ByteArray(lowLatencyChunkSize)
+            // 1024 samples * 2 channels * 2 bytes = 4096 bytes (~21.3ms per AAC frame)
+            val pcmFrameBytes = 4096
+            val pcmBuffer = ByteArray(pcmFrameBytes)
+            val bufferInfo = MediaCodec.BufferInfo()
+            val startNano = System.nanoTime()
 
             while (isRecording.get()) {
-                val bytesRead = record.read(audioBuffer, 0, lowLatencyChunkSize)
+                val bytesRead = try {
+                    record.read(pcmBuffer, 0, pcmFrameBytes)
+                } catch (_: Throwable) {
+                    -1
+                }
+
                 if (bytesRead > 0) {
-                    val pts = System.currentTimeMillis()
-                    try {
-                        synchronized(outputStream) {
-                            Protocol.writeHeader(outputStream, Protocol.TYPE_AUDIO_DATA, bytesRead, pts)
-                            outputStream.write(audioBuffer, 0, bytesRead)
-                            outputStream.flush()
+                    var offset = 0
+                    while (offset < bytesRead && isRecording.get()) {
+                        val inIndex = try {
+                            codec.dequeueInputBuffer(10_000)
+                        } catch (_: Throwable) {
+                            -1
                         }
-                    } catch (e: Exception) {
-                        onStreamError?.invoke("Audio connection lost")
+                        if (inIndex >= 0) {
+                            val inBuffer: ByteBuffer? = try {
+                                codec.getInputBuffer(inIndex)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (inBuffer != null) {
+                                inBuffer.clear()
+                                val toWrite = minOf(inBuffer.remaining(), bytesRead - offset)
+                                inBuffer.put(pcmBuffer, offset, toWrite)
+                                val ptsUs = (System.nanoTime() - startNano) / 1000L
+                                try {
+                                    codec.queueInputBuffer(inIndex, 0, toWrite, ptsUs, 0)
+                                } catch (_: Throwable) {
+                                    isRecording.set(false)
+                                    break
+                                }
+                                offset += toWrite
+                            } else {
+                                try {
+                                    codec.queueInputBuffer(inIndex, 0, 0, 0, 0)
+                                } catch (_: Throwable) {}
+                                break
+                            }
+                        } else {
+                            // Drain output first if input buffers are full
+                            if (!drainEncodedFrames(codec, bufferInfo, outputStream)) {
+                                isRecording.set(false)
+                                break
+                            }
+                        }
+                    }
+
+                    if (!drainEncodedFrames(codec, bufferInfo, outputStream)) {
                         break
                     }
                 } else {
-                    try { Thread.sleep(10) } catch (_: Exception) {}
+                    try { Thread.sleep(10) } catch (_: InterruptedException) { break }
                 }
             }
-        }, "Suryacast-AudioCapture").apply {
+        }, "Suryacast-AudioAacCapture").apply {
             priority = Thread.NORM_PRIORITY
             start()
         }
+    }
+
+    private var adtsPacketBuffer = ByteArray(4096)
+
+    private fun drainEncodedFrames(
+        codec: MediaCodec,
+        bufferInfo: MediaCodec.BufferInfo,
+        outputStream: OutputStream
+    ): Boolean {
+        while (isRecording.get()) {
+            val outIndex = try {
+                codec.dequeueOutputBuffer(bufferInfo, 0)
+            } catch (_: Throwable) {
+                return false
+            }
+
+            if (outIndex < 0) {
+                break
+            }
+
+            val outBuffer: ByteBuffer? = try {
+                codec.getOutputBuffer(outIndex)
+            } catch (_: Throwable) {
+                null
+            }
+
+            val isCodecConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+            if (outBuffer != null && bufferInfo.size > 0 && !isCodecConfig) {
+                outBuffer.position(bufferInfo.offset)
+                outBuffer.limit(bufferInfo.offset + bufferInfo.size)
+
+                val totalLen = bufferInfo.size + ADTS_HEADER_SIZE
+                if (adtsPacketBuffer.size < totalLen) {
+                    adtsPacketBuffer = ByteArray(totalLen)
+                }
+                writeAdtsHeader(adtsPacketBuffer, 0, bufferInfo.size)
+                outBuffer.get(adtsPacketBuffer, ADTS_HEADER_SIZE, bufferInfo.size)
+
+                val pts = System.currentTimeMillis()
+                try {
+                    synchronized(outputStream) {
+                        Protocol.writeHeader(outputStream, Protocol.TYPE_AUDIO_AAC, totalLen, pts)
+                        outputStream.write(adtsPacketBuffer, 0, totalLen)
+                        outputStream.flush()
+                    }
+                } catch (_: Exception) {
+                    try { codec.releaseOutputBuffer(outIndex, false) } catch (_: Throwable) {}
+                    onStreamError?.invoke("Audio connection lost")
+                    return false
+                }
+            }
+
+            try {
+                codec.releaseOutputBuffer(outIndex, false)
+            } catch (_: Throwable) {
+                return false
+            }
+        }
+        return true
     }
 
     fun stop() {
@@ -100,13 +270,23 @@ class AudioCaptureEngine(
         try {
             workerThread?.interrupt()
             workerThread?.join(500)
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
+        workerThread = null
 
         try {
             audioRecord?.stop()
+        } catch (_: Exception) {}
+        try {
             audioRecord?.release()
-        } catch (ignored: Exception) {}
-
+        } catch (_: Exception) {}
         audioRecord = null
+
+        try {
+            aacCodec?.stop()
+        } catch (_: Exception) {}
+        try {
+            aacCodec?.release()
+        } catch (_: Exception) {}
+        aacCodec = null
     }
 }

@@ -3,6 +3,7 @@ package com.suryacast.companion
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.view.Surface
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -12,10 +13,38 @@ class VideoEncoder(
     private val width: Int = 1920,
     private val height: Int = 1080,
     private val fps: Int = 60,
-    private val bitrate: Int = 30_000_000, // 30 Mbps for pristine 4K/1080p text clarity
+    private val bitrate: Int = 24_000_000,
     private val useHevc: Boolean = false,
     private val onStreamError: ((String) -> Unit)? = null
 ) {
+    companion object {
+        private const val IDLE_REPEAT_FRAME_US = 100_000L
+
+        /**
+         * Computes 16-pixel aligned dimensions preserving device aspect ratio without a forced 1920 clamp.
+         * If [requestedMaxEdge] > 0, scales down only if the physical major edge exceeds [requestedMaxEdge].
+         */
+        fun computeAlignedDimensions(
+            physW: Int,
+            physH: Int,
+            requestedMaxEdge: Int,
+            isLandscape: Boolean
+        ): Pair<Int, Int> {
+            val safeW = maxOf(16, physW)
+            val safeH = maxOf(16, physH)
+            val nativeMajor = maxOf(safeW, safeH)
+            val nativeMinor = minOf(safeW, safeH)
+
+            val targetMajor = if (requestedMaxEdge > 0) minOf(nativeMajor, requestedMaxEdge) else nativeMajor
+            val targetMinor = maxOf(16, (nativeMinor.toLong() * targetMajor / nativeMajor).toInt())
+
+            val alignedMajor = maxOf(16, ((targetMajor + 8) / 16) * 16)
+            val alignedMinor = maxOf(16, ((targetMinor + 8) / 16) * 16)
+
+            return if (isLandscape) alignedMajor to alignedMinor else alignedMinor to alignedMajor
+        }
+    }
+
     private var mediaCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var outputStream: OutputStream? = null
@@ -39,25 +68,15 @@ class VideoEncoder(
             isActualHevc = false
         }
 
-        val alignedWidth = maxOf(16, (width / 16) * 16)
-        val alignedHeight = maxOf(16, (height / 16) * 16)
-
-        val targetBitrate = minOf(bitrate, 30_000_000)
+        val alignedWidth = maxOf(16, ((width + 8) / 16) * 16)
+        val alignedHeight = maxOf(16, ((height + 8) / 16) * 16)
+        val targetBitrate = maxOf(bitrate, 1_000_000)
+        val targetFps = maxOf(fps, 15)
 
         val format = MediaFormat.createVideoFormat(mime, alignedWidth, alignedHeight).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1) // Keyframe every 1 second
+            applyCommonEncoderOptions(this, targetBitrate, targetFps)
             try { setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) } catch (_: Exception) {}
-            try { setInteger(MediaFormat.KEY_LATENCY, 0) } catch (_: Exception) {}
-            try { setInteger(MediaFormat.KEY_PRIORITY, 0) } catch (_: Exception) {}
-            try { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) } catch (_: Exception) {}
             try { setFloat(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toFloat()) } catch (_: Exception) {}
-            // Prepend SPS/PPS to sync frames so decoder never gets out of sync
-            try { setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1) } catch (_: Exception) {}
-            // Repeat previous frame every 100ms when screen is idle so still images stay alive and clear
-            try { setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L) } catch (_: Exception) {}
 
             if (mime == MediaFormat.MIMETYPE_VIDEO_AVC) {
                 try {
@@ -87,14 +106,8 @@ class VideoEncoder(
 
             // Safe fallback without explicit profile - lets hardware pick its native defaults
             val fallbackFormat = MediaFormat.createVideoFormat(mime, alignedWidth, alignedHeight).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                applyCommonEncoderOptions(this, targetBitrate, targetFps)
                 try { setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) } catch (_: Exception) {}
-                try { setInteger(MediaFormat.KEY_LATENCY, 0) } catch (_: Exception) {}
-                try { setInteger(MediaFormat.KEY_PRIORITY, 0) } catch (_: Exception) {}
-                try { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) } catch (_: Exception) {}
             }
             try {
                 codec.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -102,17 +115,14 @@ class VideoEncoder(
             } catch (_: Exception) {}
         }
 
-        // Ultimate safe 1080p fallback
+        // Ultimate safe 1080p fallback if hardware VPU rejects 4K/1440p dimensions or bitrate
         if (!configured) {
             try { codec.release() } catch (_: Exception) {}
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val safeW = if (alignedWidth >= alignedHeight) 1920 else 1080
             val safeH = if (alignedWidth >= alignedHeight) 1080 else 1920
             val basicFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, safeW, safeH).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 15_000_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                applyCommonEncoderOptions(this, minOf(targetBitrate, 24_000_000), minOf(targetFps, 60))
             }
             codec.configure(basicFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
@@ -120,6 +130,25 @@ class VideoEncoder(
         inputSurface = codec.createInputSurface()
         mediaCodec = codec
         return inputSurface!!
+    }
+
+    private fun applyCommonEncoderOptions(format: MediaFormat, targetBitrate: Int, targetFps: Int) {
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        format.setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1) // Keyframe every 1 second
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try { format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709) } catch (_: Exception) {}
+            try { format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL) } catch (_: Exception) {}
+        }
+        try { format.setInteger(MediaFormat.KEY_LATENCY, 0) } catch (_: Exception) {}
+        try { format.setInteger(MediaFormat.KEY_PRIORITY, 0) } catch (_: Exception) {}
+        try { format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) } catch (_: Exception) {}
+        // Prepend SPS/PPS/VPS to sync frames so decoder never gets out of sync
+        try { format.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1) } catch (_: Exception) {}
+        // Repeat previous frame every 100ms when screen is idle so static screens stay crisp without stressing CPU/GPU
+        try { format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, IDLE_REPEAT_FRAME_US) } catch (_: Exception) {}
     }
 
     fun startStreaming(stream: OutputStream) {
@@ -137,7 +166,7 @@ class VideoEncoder(
             while (isRunning.get()) {
                 val outIndex = try {
                     codec.dequeueOutputBuffer(bufferInfo, 2_000)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     break
                 }
 
@@ -163,7 +192,7 @@ class VideoEncoder(
                                         out.write(configBytes)
                                         out.flush()
                                     }
-                                } catch (e: Exception) {
+                                } catch (_: Exception) {
                                     onStreamError?.invoke("Connection lost to PC")
                                     break
                                 }
@@ -173,13 +202,14 @@ class VideoEncoder(
                             if (out != null) {
                                 try {
                                     synchronized(out) {
-                                        if (isKeyFrame && cachedCodecConfig != null) {
-                                            val totalSize = cachedCodecConfig.size + bufferInfo.size
+                                        val cfg = cachedCodecConfig
+                                        if (isKeyFrame && cfg != null) {
+                                            val totalSize = cfg.size + bufferInfo.size
                                             if (reusablePayload.size < totalSize) {
                                                 reusablePayload = ByteArray(totalSize)
                                             }
-                                            System.arraycopy(cachedCodecConfig, 0, reusablePayload, 0, cachedCodecConfig.size)
-                                            encodedBuffer.get(reusablePayload, cachedCodecConfig.size, bufferInfo.size)
+                                            System.arraycopy(cfg, 0, reusablePayload, 0, cfg.size)
+                                            encodedBuffer.get(reusablePayload, cfg.size, bufferInfo.size)
 
                                             Protocol.writeHeader(out, frameType, totalSize, bufferInfo.presentationTimeUs / 1000)
                                             out.write(reusablePayload, 0, totalSize)
@@ -195,7 +225,7 @@ class VideoEncoder(
                                             out.flush()
                                         }
                                     }
-                                } catch (e: Exception) {
+                                } catch (_: Exception) {
                                     onStreamError?.invoke("Connection lost to PC")
                                     break // Socket closed or write error
                                 }
@@ -204,7 +234,7 @@ class VideoEncoder(
                     }
                     try {
                         codec.releaseOutputBuffer(outIndex, false)
-                    } catch (e: Exception) {
+                    } catch (_: Exception) {
                         break
                     }
                 }
@@ -217,12 +247,12 @@ class VideoEncoder(
         try {
             workerThread?.interrupt()
             workerThread?.join(500)
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
 
         try {
             mediaCodec?.stop()
             mediaCodec?.release()
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
 
         mediaCodec = null
         inputSurface = null

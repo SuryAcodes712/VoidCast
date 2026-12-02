@@ -38,11 +38,13 @@ class ScreenCaptureService : Service() {
         const val EXTRA_DATA_INTENT = "extra_data_intent"
         const val EXTRA_HOST = "extra_host"
         const val EXTRA_PORT = "extra_port"
+        const val EXTRA_AUDIO_PORT = "extra_audio_port"
         const val EXTRA_WIDTH = "extra_width"
         const val EXTRA_HEIGHT = "extra_height"
         const val EXTRA_DPI = "extra_dpi"
         const val EXTRA_FPS = "extra_fps"
         const val EXTRA_CODEC = "extra_codec"
+        const val EXTRA_BITRATE_KBPS = "extra_bitrate_kbps"
 
         interface StreamStateListener {
             fun onStreamingStarted(host: String, port: Int)
@@ -67,14 +69,17 @@ class ScreenCaptureService : Service() {
     private var audioEngine: AudioCaptureEngine? = null
 
     private var socket: Socket? = null
+    private var audioControlSocket: Socket? = null
     private val isRunning = AtomicBoolean(false)
     private var controlThread: Thread? = null
+    private var audioControlThread: Thread? = null
 
     private var currentWidth: Int = 1920
     private var currentHeight: Int = 1080
     private var currentDpi: Int = 320
     private var currentFps: Int = 60
     private var currentCodec: Byte = Protocol.CODEC_H264
+    private var currentBitrateKbps: Int = 24000
     private var currentRotation: Int = -1
 
     private var displayManager: DisplayManager? = null
@@ -97,14 +102,22 @@ class ScreenCaptureService : Service() {
             }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-                val dataIntent: Intent? = intent.getParcelableExtra(EXTRA_DATA_INTENT)
+                @Suppress("DEPRECATION")
+                val dataIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_DATA_INTENT, Intent::class.java)
+                } else {
+                    intent.getParcelableExtra(EXTRA_DATA_INTENT)
+                }
                 val host = intent.getStringExtra(EXTRA_HOST) ?: "127.0.0.1"
                 val port = intent.getIntExtra(EXTRA_PORT, Protocol.DEFAULT_PORT)
+                val defaultAudioPort = if (port > 2) port - 2 else Protocol.DEFAULT_AUDIO_CONTROL_PORT
+                val audioPort = intent.getIntExtra(EXTRA_AUDIO_PORT, defaultAudioPort)
                 val width = intent.getIntExtra(EXTRA_WIDTH, 1920)
                 val height = intent.getIntExtra(EXTRA_HEIGHT, 1080)
                 val dpi = intent.getIntExtra(EXTRA_DPI, 320)
                 val fps = intent.getIntExtra(EXTRA_FPS, 60)
                 val codec = intent.getByteExtra(EXTRA_CODEC, Protocol.CODEC_H264)
+                val bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 24000)
 
                 val notification = buildNotification("Streaming to $host:$port")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -119,7 +132,7 @@ class ScreenCaptureService : Service() {
                     startForeground(NOTIFICATION_ID, notification)
                 }
 
-                startStreaming(resultCode, dataIntent, host, port, width, height, dpi, fps, codec)
+                startStreaming(resultCode, dataIntent, host, port, audioPort, width, height, dpi, fps, codec, bitrateKbps)
             }
         }
 
@@ -131,11 +144,13 @@ class ScreenCaptureService : Service() {
         dataIntent: Intent?,
         host: String,
         port: Int,
+        audioPort: Int,
         width: Int,
         height: Int,
         dpi: Int,
         fps: Int,
-        codec: Byte
+        codec: Byte,
+        bitrateKbps: Int
     ) {
         if (isRunning.get() || dataIntent == null) return
         isRunning.set(true)
@@ -145,6 +160,7 @@ class ScreenCaptureService : Service() {
         currentDpi = dpi
         currentFps = fps
         currentCodec = codec
+        currentBitrateKbps = if (bitrateKbps > 0) bitrateKbps else 24000
 
         val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         displayManager = dm
@@ -153,19 +169,11 @@ class ScreenCaptureService : Service() {
 
         Thread {
             try {
-                // Compute subnet PC fallback automatically
-                val deviceIp = ServerDiscovery.getLocalDeviceIp()
-                val subnetPcIp = if (deviceIp != null && deviceIp.contains(".")) {
-                    val p = deviceIp.split(".")
-                    if (p.size == 4) "${p[0]}.${p[1]}.${p[2]}.8" else null
-                } else null
-
-                // Try discovered target, USB localhost (127.0.0.1), subnet fallback, and default PC IP
+                val savedHost = ServerDiscovery.getSavedHost(this)
                 val candidateHosts = listOfNotNull(
                     if (host != "127.0.0.1") host else null,
-                    "127.0.0.1",
-                    subnetPcIp,
-                    "192.168.1.8"
+                    savedHost,
+                    "127.0.0.1"
                 ).distinct()
 
                 var clientSocket: Socket? = null
@@ -191,11 +199,39 @@ class ScreenCaptureService : Service() {
                 }
                 socket = clientSocket
 
-                val outputStream: OutputStream = clientSocket.getOutputStream()
-                val inputStream: InputStream = clientSocket.getInputStream()
+                // Connect dedicated audio & control socket (port 8886) with clean fallback to video socket
+                var dedicatedAudioSocket: Socket? = null
+                if (audioPort in 1..65535) {
+                    try {
+                        val asock = Socket()
+                        asock.connect(InetSocketAddress(resolvedHost, audioPort), 800)
+                        asock.tcpNoDelay = true
+                        asock.sendBufferSize = 64 * 1024
+                        dedicatedAudioSocket = asock
+                    } catch (_: Exception) {
+                        dedicatedAudioSocket = null
+                    }
+                }
+                audioControlSocket = dedicatedAudioSocket
 
-                // Send Config Info Header & Payload
-                val configPayload = Protocol.serializeConfigInfo(width, height, dpi, currentRotation, codec, fps)
+                if (resolvedHost != "127.0.0.1") {
+                    ServerDiscovery.saveLastTarget(
+                        this,
+                        ServerDiscovery.ConnectionTarget(
+                            host = resolvedHost,
+                            port = port,
+                            type = ServerDiscovery.ConnectionType.WIFI,
+                            audioControlPort = audioPort
+                        )
+                    )
+                }
+
+                val outputStream: OutputStream = clientSocket.getOutputStream()
+
+                // Send Config Info Header & Payload (25-byte extended header with bitrateKbps)
+                val configPayload = Protocol.serializeConfigInfo(
+                    width, height, dpi, currentRotation, codec, fps, currentBitrateKbps
+                )
                 synchronized(outputStream) {
                     Protocol.writeHeader(outputStream, Protocol.TYPE_CONFIG_INFO, configPayload.size, System.currentTimeMillis())
                     outputStream.write(configPayload)
@@ -223,6 +259,7 @@ class ScreenCaptureService : Service() {
                     width = width,
                     height = height,
                     fps = fps,
+                    bitrate = currentBitrateKbps * 1000,
                     useHevc = codec == Protocol.CODEC_HEVC,
                     onStreamError = { errorReason ->
                         stopStreaming(errorReason)
@@ -263,58 +300,94 @@ class ScreenCaptureService : Service() {
                 }
                 dm?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
 
-                // Start Audio Capture safely
+                // Start AAC-LC Audio Capture safely on dedicated audio socket (or main socket fallback)
                 try {
+                    val audioStream = dedicatedAudioSocket?.getOutputStream() ?: outputStream
                     val audio = AudioCaptureEngine(
-                        onStreamError = { errorReason ->
-                            stopStreaming(errorReason)
+                        onStreamError = { _ ->
+                            // Audio channel loss must never interrupt video streaming
                         }
                     )
-                    audio.startCapture(projection, outputStream)
+                    audio.startAacCapture(projection, audioStream)
                     audioEngine = audio
-                } catch (e: Throwable) {
-                    // Audio playback capture not supported or permitted; continue video stream
+                } catch (_: Throwable) {
+                    // Audio playback capture blocked or unsupported; continue video stream
                 }
 
-                // Start Control Listening Loop
-                controlThread = Thread {
-                    try {
-                        while (isRunning.get() && !clientSocket.isClosed) {
-                            val header = Protocol.readHeader(inputStream) ?: break
-                            val payload = ByteArray(header.payloadLength)
-                            var read = 0
-                            while (read < header.payloadLength) {
-                                val r = inputStream.read(payload, read, header.payloadLength - read)
-                                if (r <= 0) break
-                                read += r
-                            }
-
-                            if (header.type == Protocol.TYPE_CONFIG_REQUEST) {
-                                val newConfig = Protocol.parseConfigInfo(payload)
-                                if (newConfig != null) {
-                                    val isLandscape = (currentRotation == Surface.ROTATION_90 || currentRotation == Surface.ROTATION_270)
-                                    val reqW = if (isLandscape) maxOf(newConfig.width, newConfig.height) else minOf(newConfig.width, newConfig.height)
-                                    val reqH = if (isLandscape) minOf(newConfig.width, newConfig.height) else maxOf(newConfig.width, newConfig.height)
-                                    currentFps = newConfig.fps
-                                    currentCodec = newConfig.codec
-                                    Thread {
-                                        reconfigureDisplay(reqW, reqH, currentDpi, currentRotation)
-                                    }.start()
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        // Socket closed
-                    } finally {
-                        stopStreaming("Remote disconnected")
-                    }
-                }.apply { start() }
+                // Listen for control frames (TYPE_KEYFRAME_REQUEST, TYPE_CONFIG_REQUEST, touch) on both sockets
+                controlThread = startControlLoop(clientSocket, isMainSocket = true, threadName = "Suryacast-MainControl")
+                if (dedicatedAudioSocket != null) {
+                    audioControlThread = startControlLoop(dedicatedAudioSocket, isMainSocket = false, threadName = "Suryacast-AudioControl")
+                }
 
             } catch (e: Exception) {
                 stateListener?.onStreamingError("Streaming error: ${e.localizedMessage}")
                 stopStreaming(e.message)
             }
         }.start()
+    }
+
+    private fun startControlLoop(targetSocket: Socket, isMainSocket: Boolean, threadName: String): Thread {
+        return Thread({
+            try {
+                val stream: InputStream = targetSocket.getInputStream()
+                while (isRunning.get() && !targetSocket.isClosed) {
+                    val header = Protocol.readHeader(stream) ?: break
+                    if (!Protocol.isValidPayloadLength(header.payloadLength)) break
+
+                    val payload = if (header.payloadLength > 0) {
+                        val buf = ByteArray(header.payloadLength)
+                        var read = 0
+                        while (read < header.payloadLength) {
+                            val r = stream.read(buf, read, header.payloadLength - read)
+                            if (r <= 0) break
+                            read += r
+                        }
+                        if (read < header.payloadLength) break
+                        buf
+                    } else {
+                        ByteArray(0)
+                    }
+
+                    when (header.type) {
+                        Protocol.TYPE_KEYFRAME_REQUEST -> {
+                            videoEncoder?.requestKeyframe()
+                        }
+                        Protocol.TYPE_CONFIG_REQUEST -> {
+                            val newConfig = Protocol.parseConfigInfo(payload)
+                            if (newConfig != null) {
+                                val isLandscape = (currentRotation == Surface.ROTATION_90 || currentRotation == Surface.ROTATION_270)
+                                val reqW = if (isLandscape) maxOf(newConfig.width, newConfig.height) else minOf(newConfig.width, newConfig.height)
+                                val reqH = if (isLandscape) minOf(newConfig.width, newConfig.height) else maxOf(newConfig.width, newConfig.height)
+                                if (newConfig.fps > 0) currentFps = newConfig.fps
+                                currentCodec = newConfig.codec
+                                if (newConfig.bitrateKbps > 0) currentBitrateKbps = newConfig.bitrateKbps
+                                Thread {
+                                    reconfigureDisplay(reqW, reqH, currentDpi, currentRotation, forceReconfig = true)
+                                }.start()
+                            }
+                        }
+                        Protocol.TYPE_CONTROL_TOUCH, Protocol.TYPE_CONTROL_KEY -> {
+                            handleRemoteControlFrame(header.type, payload)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Socket closed
+            } finally {
+                if (isMainSocket) {
+                    stopStreaming("Remote disconnected")
+                }
+            }
+        }, threadName).apply { start() }
+    }
+
+    /**
+     * Hook for Task 8 (Android Accessibility Touch/Key Injection).
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun handleRemoteControlFrame(type: Byte, payload: ByteArray) {
+        // Reserved for Accessibility input injection in Task 8
     }
 
     private fun checkAndHandleDisplayRotation() {
@@ -334,7 +407,13 @@ class ScreenCaptureService : Service() {
         }.start()
     }
 
-    private fun reconfigureDisplay(targetW: Int = -1, targetH: Int = -1, targetDpi: Int = -1, targetRotation: Int = -1) {
+    private fun reconfigureDisplay(
+        targetW: Int = -1,
+        targetH: Int = -1,
+        targetDpi: Int = -1,
+        targetRotation: Int = -1,
+        forceReconfig: Boolean = false
+    ) {
         synchronized(reconfigLock) {
             if (!isRunning.get()) return
 
@@ -351,22 +430,15 @@ class ScreenCaptureService : Service() {
             val newDpi = if (targetDpi > 0) targetDpi else metrics.densityDpi
 
             val isLandscape = (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270)
-            val nativeMajor = maxOf(physW, physH)
-            val nativeMinor = minOf(physW, physH)
+            val requestedMax = if (targetW > 0 && targetH > 0) maxOf(targetW, targetH) else 0
+            val (alignedW, alignedH) = VideoEncoder.computeAlignedDimensions(
+                physW = physW,
+                physH = physH,
+                requestedMaxEdge = requestedMax,
+                isLandscape = isLandscape
+            )
 
-            // Calculate max dimension from request (e.g. 1920 for 1080p, 2560 for 1440p, 3840 for 4K)
-            val requestedMax = if (targetW > 0 && targetH > 0) maxOf(targetW, targetH) else nativeMajor
-            val targetMajor = minOf(nativeMajor, requestedMax)
-            val targetMinor = (nativeMinor * targetMajor) / nativeMajor
-
-            // Align dimensions to 16 for hardware encoder compliance
-            val alignedMajor = maxOf(16, ((targetMajor + 8) / 16) * 16)
-            val alignedMinor = maxOf(16, ((targetMinor + 8) / 16) * 16)
-
-            val alignedW = if (isLandscape) alignedMajor else alignedMinor
-            val alignedH = if (isLandscape) alignedMinor else alignedMajor
-
-            if (alignedW == currentWidth && alignedH == currentHeight && rotation == currentRotation) {
+            if (!forceReconfig && alignedW == currentWidth && alignedH == currentHeight && rotation == currentRotation) {
                 return
             }
 
@@ -379,11 +451,12 @@ class ScreenCaptureService : Service() {
             }
 
             try {
-                // 1. Prepare new video encoder with new dimensions
+                // 1. Prepare new video encoder with new dimensions / preset
                 val newEncoder = VideoEncoder(
                     width = alignedW,
                     height = alignedH,
                     fps = currentFps,
+                    bitrate = currentBitrateKbps * 1000,
                     useHevc = (currentCodec == Protocol.CODEC_HEVC),
                     onStreamError = { errorReason ->
                         stopStreaming(errorReason)
@@ -407,7 +480,9 @@ class ScreenCaptureService : Service() {
                 currentRotation = rotation
 
                 // 5. Send updated config info header & payload to PC so receiver updates buffer immediately
-                val configPayload = Protocol.serializeConfigInfo(alignedW, alignedH, newDpi, rotation, currentCodec, currentFps)
+                val configPayload = Protocol.serializeConfigInfo(
+                    alignedW, alignedH, newDpi, rotation, currentCodec, currentFps, currentBitrateKbps
+                )
                 synchronized(out) {
                     Protocol.writeHeader(out, Protocol.TYPE_CONFIG_INFO, configPayload.size, System.currentTimeMillis())
                     out.write(configPayload)
@@ -418,7 +493,7 @@ class ScreenCaptureService : Service() {
                 newEncoder.startStreaming(out)
                 newEncoder.requestKeyframe()
 
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 // Ignore transient rotation reconfig error
             }
         }
@@ -433,35 +508,29 @@ class ScreenCaptureService : Service() {
             if (displayListener != null && displayManager != null) {
                 displayManager?.unregisterDisplayListener(displayListener)
             }
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
         displayListener = null
         displayManager = null
 
-        try {
-            audioEngine?.stop()
-        } catch (ignored: Exception) {}
-        try {
-            videoEncoder?.stop()
-        } catch (ignored: Exception) {}
-        try {
-            virtualDisplay?.release()
-        } catch (ignored: Exception) {}
-        try {
-            mediaProjection?.stop()
-        } catch (ignored: Exception) {}
-        try {
-            socket?.close()
-        } catch (ignored: Exception) {}
+        try { audioEngine?.stop() } catch (_: Exception) {}
+        try { videoEncoder?.stop() } catch (_: Exception) {}
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        try { audioControlSocket?.close() } catch (_: Exception) {}
+        try { socket?.close() } catch (_: Exception) {}
 
         audioEngine = null
         videoEncoder = null
         virtualDisplay = null
         mediaProjection = null
+        audioControlSocket = null
         socket = null
+        controlThread = null
+        audioControlThread = null
 
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
         stopSelf()
 
         stateListener?.onStreamingStopped(reason)
