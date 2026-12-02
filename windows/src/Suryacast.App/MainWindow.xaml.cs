@@ -545,12 +545,17 @@ namespace Suryacast.App
                 {
                     TxtLatency.Text = "< 5 ms";
                 }
+
+                string renderMode = (_gpuRenderer != null && _gpuRenderer.IsGpuActive) ? "D3D11 GPU" : "CPU FALLBACK";
+                string decodeMode = _videoDecoder.IsHardwareAccelerated ? "D3D11VA" : "SW";
+                TxtBadge.Text = $"{renderMode} • {decodeMode}";
             }
             else
             {
                 TxtFps.Text = "0.0";
                 TxtBitrate.Text = "0.0 Mbps";
                 TxtLatency.Text = "-- ms";
+                TxtBadge.Text = "PRO EDITION";
             }
         }
 

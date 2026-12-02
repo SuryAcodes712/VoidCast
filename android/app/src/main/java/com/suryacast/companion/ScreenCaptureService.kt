@@ -190,7 +190,7 @@ class ScreenCaptureService : Service() {
                         val s = Socket()
                         s.connect(InetSocketAddress(target, port), 1200)
                         s.tcpNoDelay = true
-                        s.sendBufferSize = 256 * 1024 // 256KB low-latency socket buffer (prevents bufferbloat queueing)
+                        s.sendBufferSize = 64 * 1024 // 64KB low-latency socket buffer (prevents Wi-Fi bufferbloat queueing)
                         clientSocket = s
                         resolvedHost = target
                         break

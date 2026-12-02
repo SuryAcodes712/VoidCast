@@ -57,31 +57,40 @@ object Protocol {
         val pressure: Float
     )
 
-    fun writeHeader(os: OutputStream, type: Byte, payloadLength: Int, ptsTimestamp: Long) {
-        val buffer = ByteArray(HEADER_SIZE)
+    fun writeHeaderToBuffer(
+        buffer: ByteArray,
+        offset: Int = 0,
+        type: Byte,
+        payloadLength: Int,
+        ptsTimestamp: Long
+    ) {
         // Magic
-        buffer[0] = (MAGIC.toInt() shr 8).toByte()
-        buffer[1] = MAGIC.toByte()
+        buffer[offset] = (MAGIC.toInt() shr 8).toByte()
+        buffer[offset + 1] = MAGIC.toByte()
 
         // Type
-        buffer[2] = type
+        buffer[offset + 2] = type
 
         // PayloadLength (Big-Endian)
-        buffer[3] = (payloadLength shr 24).toByte()
-        buffer[4] = (payloadLength shr 16).toByte()
-        buffer[5] = (payloadLength shr 8).toByte()
-        buffer[6] = payloadLength.toByte()
+        buffer[offset + 3] = (payloadLength shr 24).toByte()
+        buffer[offset + 4] = (payloadLength shr 16).toByte()
+        buffer[offset + 5] = (payloadLength shr 8).toByte()
+        buffer[offset + 6] = payloadLength.toByte()
 
         // PtsTimestamp (Big-Endian)
-        buffer[7] = (ptsTimestamp shr 56).toByte()
-        buffer[8] = (ptsTimestamp shr 48).toByte()
-        buffer[9] = (ptsTimestamp shr 40).toByte()
-        buffer[10] = (ptsTimestamp shr 32).toByte()
-        buffer[11] = (ptsTimestamp shr 24).toByte()
-        buffer[12] = (ptsTimestamp shr 16).toByte()
-        buffer[13] = (ptsTimestamp shr 8).toByte()
-        buffer[14] = ptsTimestamp.toByte()
+        buffer[offset + 7] = (ptsTimestamp shr 56).toByte()
+        buffer[offset + 8] = (ptsTimestamp shr 48).toByte()
+        buffer[offset + 9] = (ptsTimestamp shr 40).toByte()
+        buffer[offset + 10] = (ptsTimestamp shr 32).toByte()
+        buffer[offset + 11] = (ptsTimestamp shr 24).toByte()
+        buffer[offset + 12] = (ptsTimestamp shr 16).toByte()
+        buffer[offset + 13] = (ptsTimestamp shr 8).toByte()
+        buffer[offset + 14] = ptsTimestamp.toByte()
+    }
 
+    fun writeHeader(os: OutputStream, type: Byte, payloadLength: Int, ptsTimestamp: Long) {
+        val buffer = ByteArray(HEADER_SIZE)
+        writeHeaderToBuffer(buffer, 0, type, payloadLength, ptsTimestamp)
         os.write(buffer)
     }
 

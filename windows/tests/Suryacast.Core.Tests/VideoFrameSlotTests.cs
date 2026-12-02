@@ -203,5 +203,27 @@ namespace Suryacast.Core.Tests
             Assert.Equal(128, latest!.Width);
             latest.Dispose();
         }
+
+        [Fact]
+        public void AnnexBHelper_DetectsH264AndHevcSyncFramesAndIgnoresInterFrames()
+        {
+            // H.264 SPS (nalType 7 = 0x67) and IDR (nalType 5 = 0x65) vs non-IDR P-frame (nalType 1 = 0x41)
+            byte[] h264SpsIdr = { 0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28 };
+            byte[] h264Idr3Byte = { 0x00, 0x00, 0x01, 0x65, 0x88, 0x84 };
+            byte[] h264PFrame = { 0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22 };
+
+            Assert.True(AnnexBHelper.ContainsSyncFrame(h264SpsIdr, isHevc: false));
+            Assert.True(AnnexBHelper.ContainsSyncFrame(h264Idr3Byte, isHevc: false));
+            Assert.False(AnnexBHelper.ContainsSyncFrame(h264PFrame, isHevc: false));
+
+            // HEVC VPS (nalType 32 -> 0x40), IDR_W_RADL (nalType 19 -> 0x26), TRAIL_R P-frame (nalType 1 -> 0x02)
+            byte[] hevcVps = { 0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C };
+            byte[] hevcIdr = { 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF };
+            byte[] hevcTrail = { 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0 };
+
+            Assert.True(AnnexBHelper.ContainsSyncFrame(hevcVps, isHevc: true));
+            Assert.True(AnnexBHelper.ContainsSyncFrame(hevcIdr, isHevc: true));
+            Assert.False(AnnexBHelper.ContainsSyncFrame(hevcTrail, isHevc: true));
+        }
     }
 }

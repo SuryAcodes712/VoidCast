@@ -76,7 +76,7 @@ class VideoEncoder(
         val format = MediaFormat.createVideoFormat(mime, alignedWidth, alignedHeight).apply {
             applyCommonEncoderOptions(this, targetBitrate, targetFps)
             try { setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) } catch (_: Exception) {}
-            try { setFloat(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toFloat()) } catch (_: Exception) {}
+            try { setFloat(MediaFormat.KEY_OPERATING_RATE, (targetFps * 2).coerceAtLeast(120).toFloat()) } catch (_: Exception) {}
 
             if (mime == MediaFormat.MIMETYPE_VIDEO_AVC) {
                 try {
@@ -142,7 +142,7 @@ class VideoEncoder(
             try { format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709) } catch (_: Exception) {}
             try { format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL) } catch (_: Exception) {}
         }
-        try { format.setInteger(MediaFormat.KEY_LATENCY, 0) } catch (_: Exception) {}
+        try { format.setInteger(MediaFormat.KEY_LATENCY, 1) } catch (_: Exception) {}
         try { format.setInteger(MediaFormat.KEY_PRIORITY, 0) } catch (_: Exception) {}
         try { format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) } catch (_: Exception) {}
         // Prepend SPS/PPS/VPS to sync frames so decoder never gets out of sync
@@ -160,7 +160,7 @@ class VideoEncoder(
         workerThread = Thread({
             val bufferInfo = MediaCodec.BufferInfo()
             val frameType = if (isActualHevc) Protocol.TYPE_VIDEO_HEVC else Protocol.TYPE_VIDEO_H264
-            var reusablePayload = ByteArray(256 * 1024)
+            var reusablePacket = ByteArray(Protocol.HEADER_SIZE + 256 * 1024)
             var cachedCodecConfig: ByteArray? = null
 
             while (isRunning.get()) {
@@ -186,10 +186,15 @@ class VideoEncoder(
 
                             val out = outputStream
                             if (out != null) {
+                                val totalPacketLen = Protocol.HEADER_SIZE + configBytes.size
+                                if (reusablePacket.size < totalPacketLen) {
+                                    reusablePacket = ByteArray(totalPacketLen)
+                                }
+                                Protocol.writeHeaderToBuffer(reusablePacket, 0, frameType, configBytes.size, 0)
+                                System.arraycopy(configBytes, 0, reusablePacket, Protocol.HEADER_SIZE, configBytes.size)
                                 try {
                                     synchronized(out) {
-                                        Protocol.writeHeader(out, frameType, configBytes.size, 0)
-                                        out.write(configBytes)
+                                        out.write(reusablePacket, 0, totalPacketLen)
                                         out.flush()
                                     }
                                 } catch (_: Exception) {
@@ -200,30 +205,35 @@ class VideoEncoder(
                         } else {
                             val out = outputStream
                             if (out != null) {
+                                val cfg = cachedCodecConfig
+                                val payloadSize = if (isKeyFrame && cfg != null) {
+                                    cfg.size + bufferInfo.size
+                                } else {
+                                    bufferInfo.size
+                                }
+                                val totalPacketLen = Protocol.HEADER_SIZE + payloadSize
+                                if (reusablePacket.size < totalPacketLen) {
+                                    reusablePacket = ByteArray(totalPacketLen)
+                                }
+
+                                Protocol.writeHeaderToBuffer(
+                                    reusablePacket,
+                                    0,
+                                    frameType,
+                                    payloadSize,
+                                    System.currentTimeMillis()
+                                )
+                                if (isKeyFrame && cfg != null) {
+                                    System.arraycopy(cfg, 0, reusablePacket, Protocol.HEADER_SIZE, cfg.size)
+                                    encodedBuffer.get(reusablePacket, Protocol.HEADER_SIZE + cfg.size, bufferInfo.size)
+                                } else {
+                                    encodedBuffer.get(reusablePacket, Protocol.HEADER_SIZE, bufferInfo.size)
+                                }
+
                                 try {
                                     synchronized(out) {
-                                        val cfg = cachedCodecConfig
-                                        if (isKeyFrame && cfg != null) {
-                                            val totalSize = cfg.size + bufferInfo.size
-                                            if (reusablePayload.size < totalSize) {
-                                                reusablePayload = ByteArray(totalSize)
-                                            }
-                                            System.arraycopy(cfg, 0, reusablePayload, 0, cfg.size)
-                                            encodedBuffer.get(reusablePayload, cfg.size, bufferInfo.size)
-
-                                            Protocol.writeHeader(out, frameType, totalSize, bufferInfo.presentationTimeUs / 1000)
-                                            out.write(reusablePayload, 0, totalSize)
-                                            out.flush()
-                                        } else {
-                                            if (reusablePayload.size < bufferInfo.size) {
-                                                reusablePayload = ByteArray(bufferInfo.size)
-                                            }
-                                            encodedBuffer.get(reusablePayload, 0, bufferInfo.size)
-
-                                            Protocol.writeHeader(out, frameType, bufferInfo.size, bufferInfo.presentationTimeUs / 1000)
-                                            out.write(reusablePayload, 0, bufferInfo.size)
-                                            out.flush()
-                                        }
+                                        out.write(reusablePacket, 0, totalPacketLen)
+                                        out.flush()
                                     }
                                 } catch (_: Exception) {
                                     onStreamError?.invoke("Connection lost to PC")

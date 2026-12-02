@@ -126,7 +126,7 @@ namespace Suryacast.Core.Transport
                 {
                     var client = await listener.AcceptTcpClientAsync(token);
                     client.NoDelay = true; // Disable Nagle's algorithm for sub-10ms latency
-                    client.ReceiveBufferSize = 512 * 1024; // 512KB low-latency socket buffer (prevents bufferbloat delay accumulation)
+                    client.ReceiveBufferSize = 128 * 1024; // 128KB low-latency socket buffer (prevents bufferbloat delay accumulation)
 
                     var stream = client.GetStream();
                     if (isAudioControl)

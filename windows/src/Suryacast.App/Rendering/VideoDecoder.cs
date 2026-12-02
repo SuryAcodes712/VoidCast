@@ -1,6 +1,6 @@
 using System;
 using System.Buffers;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -35,10 +35,10 @@ namespace Suryacast.App.Rendering
             }
         }
 
-        // Unbounded ordered queue: never drop compressed H.264/HEVC packets pre-decode,
-        // because dropping inter-predicted P-frames corrupts the reference picture chain.
-        private readonly BlockingCollection<VideoPacket> _decodeQueue =
-            new BlockingCollection<VideoPacket>(new ConcurrentQueue<VideoPacket>());
+        // Ordered packet queue: never drops inter-frames mid-GOP; only fast-forwards to a
+        // fresh sync frame when a backlog builds so reference prediction stays intact.
+        private readonly Queue<VideoPacket> _packetQueue = new Queue<VideoPacket>();
+        private readonly object _queueLock = new object();
 
         private Thread? _decodeThread;
         private volatile bool _isRunning = false;
@@ -161,13 +161,48 @@ namespace Suryacast.App.Rendering
             Buffer.BlockCopy(data, 0, paddedData, 0, length);
             Array.Clear(paddedData, length, 64);
 
-            try
+            bool isSyncFrame = AnnexBHelper.ContainsSyncFrame(data.AsSpan(0, length), isHevc);
+            bool shouldRequestKeyframe = false;
+            bool rejected = false;
+
+            lock (_queueLock)
             {
-                _decodeQueue.Add(new VideoPacket(paddedData, length, isHevc));
+                if (!_isRunning)
+                {
+                    rejected = true;
+                }
+                else
+                {
+                    if (isSyncFrame && _packetQueue.Count >= 2)
+                    {
+                        while (_packetQueue.Count > 0)
+                        {
+                            var stale = _packetQueue.Dequeue();
+                            if (stale.Data.Length > 0)
+                            {
+                                ArrayPool<byte>.Shared.Return(stale.Data);
+                            }
+                        }
+                    }
+                    else if (_packetQueue.Count >= 4)
+                    {
+                        shouldRequestKeyframe = true;
+                    }
+
+                    _packetQueue.Enqueue(new VideoPacket(paddedData, length, isHevc));
+                    Monitor.Pulse(_queueLock);
+                }
             }
-            catch (Exception ex) when (ex is InvalidOperationException || ex is ObjectDisposedException)
+
+            if (rejected)
             {
                 ArrayPool<byte>.Shared.Return(paddedData);
+                return;
+            }
+
+            if (shouldRequestKeyframe)
+            {
+                OnKeyframeNeeded?.Invoke();
             }
         }
 
@@ -180,32 +215,40 @@ namespace Suryacast.App.Rendering
         {
             while (_isRunning)
             {
-                try
+                VideoPacket packet = default;
+                bool hasPacket = false;
+
+                lock (_queueLock)
                 {
-                    if (_decodeQueue.TryTake(out var packet, 50))
+                    while (_isRunning && _packetQueue.Count == 0)
                     {
-                        try
-                        {
-                            DecodeInternal(packet.Data, packet.Length, packet.IsHevc);
-                        }
-                        finally
-                        {
-                            if (packet.Data.Length > 0)
-                            {
-                                ArrayPool<byte>.Shared.Return(packet.Data);
-                            }
-                        }
+                        Monitor.Wait(_queueLock, 50);
+                    }
+
+                    if (_isRunning && _packetQueue.Count > 0)
+                    {
+                        packet = _packetQueue.Dequeue();
+                        hasPacket = true;
                     }
                 }
-                catch (ObjectDisposedException)
+
+                if (!hasPacket)
                 {
-                    break;
+                    continue;
                 }
-                catch (InvalidOperationException)
+
+                try
                 {
-                    break;
+                    DecodeInternal(packet.Data, packet.Length, packet.IsHevc);
                 }
                 catch { }
+                finally
+                {
+                    if (packet.Data != null && packet.Data.Length > 0)
+                    {
+                        ArrayPool<byte>.Shared.Return(packet.Data);
+                    }
+                }
             }
         }
 
@@ -257,12 +300,14 @@ namespace Suryacast.App.Rendering
                     return;
                 }
 
-                // Fallback: single-thread low-delay software decode eliminates frame-buffering lag
+                // Fallback: slice-threaded low-delay software decode (zero frame pipeline delay across cores)
                 _codecCtx = ffmpeg.avcodec_alloc_context3(_codec);
                 if (_codecCtx == null) return;
 
-                _codecCtx->thread_count = 1;
+                _codecCtx->thread_type = ffmpeg.FF_THREAD_SLICE;
+                _codecCtx->thread_count = Math.Clamp(Environment.ProcessorCount, 1, 4);
                 _codecCtx->flags |= ffmpeg.AV_CODEC_FLAG_LOW_DELAY;
+                _codecCtx->flags2 |= ffmpeg.AV_CODEC_FLAG2_FAST;
 
                 if (ffmpeg.avcodec_open2(_codecCtx, _codec, null) < 0)
                 {
@@ -312,6 +357,7 @@ namespace Suryacast.App.Rendering
             _codecCtx->get_format = _getFormatCallback;
             _codecCtx->thread_count = 1;
             _codecCtx->flags |= ffmpeg.AV_CODEC_FLAG_LOW_DELAY;
+            _codecCtx->flags2 |= ffmpeg.AV_CODEC_FLAG2_FAST;
 
             if (ffmpeg.avcodec_open2(_codecCtx, codec, null) < 0)
             {
@@ -619,11 +665,15 @@ namespace Suryacast.App.Rendering
 
         private void DrainQueue()
         {
-            while (_decodeQueue.TryTake(out var packet))
+            lock (_queueLock)
             {
-                if (packet.Data.Length > 0)
+                while (_packetQueue.Count > 0)
                 {
-                    ArrayPool<byte>.Shared.Return(packet.Data);
+                    var packet = _packetQueue.Dequeue();
+                    if (packet.Data != null && packet.Data.Length > 0)
+                    {
+                        ArrayPool<byte>.Shared.Return(packet.Data);
+                    }
                 }
             }
         }
@@ -706,12 +756,11 @@ namespace Suryacast.App.Rendering
 
         public void Dispose()
         {
-            _isRunning = false;
-            try
+            lock (_queueLock)
             {
-                _decodeQueue.CompleteAdding();
+                _isRunning = false;
+                Monitor.PulseAll(_queueLock);
             }
-            catch { }
 
             try
             {
@@ -737,8 +786,6 @@ namespace Suryacast.App.Rendering
                 }
                 catch { }
             }
-
-            _decodeQueue.Dispose();
         }
     }
 }
