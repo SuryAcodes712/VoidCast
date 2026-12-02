@@ -61,6 +61,14 @@ class ScreenCaptureService : Service() {
         @Volatile
         var connectedHost: String? = null
             private set
+
+        fun buildCandidateHosts(primaryHost: String?, savedHost: String?): List<String> {
+            return listOfNotNull(
+                primaryHost?.trim()?.takeIf { it.isNotEmpty() },
+                savedHost?.trim()?.takeIf { it.isNotEmpty() },
+                "127.0.0.1"
+            ).distinct()
+        }
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -81,6 +89,7 @@ class ScreenCaptureService : Service() {
     private var currentCodec: Byte = Protocol.CODEC_H264
     private var currentBitrateKbps: Int = 24000
     private var currentRotation: Int = -1
+    private var requestedMaxEdge: Int = 1920
 
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -161,6 +170,7 @@ class ScreenCaptureService : Service() {
         currentFps = fps
         currentCodec = codec
         currentBitrateKbps = if (bitrateKbps > 0) bitrateKbps else 24000
+        requestedMaxEdge = maxOf(width, height).coerceAtLeast(16)
 
         val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         displayManager = dm
@@ -170,11 +180,7 @@ class ScreenCaptureService : Service() {
         Thread {
             try {
                 val savedHost = ServerDiscovery.getSavedHost(this)
-                val candidateHosts = listOfNotNull(
-                    if (host != "127.0.0.1") host else null,
-                    savedHost,
-                    "127.0.0.1"
-                ).distinct()
+                val candidateHosts = buildCandidateHosts(host, savedHost)
 
                 var clientSocket: Socket? = null
                 var resolvedHost = host
@@ -356,14 +362,17 @@ class ScreenCaptureService : Service() {
                         Protocol.TYPE_CONFIG_REQUEST -> {
                             val newConfig = Protocol.parseConfigInfo(payload)
                             if (newConfig != null) {
-                                val isLandscape = (currentRotation == Surface.ROTATION_90 || currentRotation == Surface.ROTATION_270)
-                                val reqW = if (isLandscape) maxOf(newConfig.width, newConfig.height) else minOf(newConfig.width, newConfig.height)
-                                val reqH = if (isLandscape) minOf(newConfig.width, newConfig.height) else maxOf(newConfig.width, newConfig.height)
-                                if (newConfig.fps > 0) currentFps = newConfig.fps
-                                currentCodec = newConfig.codec
-                                if (newConfig.bitrateKbps > 0) currentBitrateKbps = newConfig.bitrateKbps
+                                val reqMax = maxOf(newConfig.width, newConfig.height).takeIf { it > 0 }
+                                val reqFps = newConfig.fps.takeIf { it > 0 }
+                                val reqBitrateKbps = newConfig.bitrateKbps.takeIf { it > 0 }
                                 Thread {
-                                    reconfigureDisplay(reqW, reqH, currentDpi, currentRotation, forceReconfig = true)
+                                    reconfigureDisplay(
+                                        requestedMax = reqMax,
+                                        requestedFps = reqFps,
+                                        requestedCodec = newConfig.codec,
+                                        requestedBitrateKbps = reqBitrateKbps,
+                                        forceReconfig = true
+                                    )
                                 }.start()
                             }
                         }
@@ -403,15 +412,15 @@ class ScreenCaptureService : Service() {
             try {
                 Thread.sleep(80) // Allow system orientation transition animation to finish
             } catch (_: InterruptedException) {}
-            reconfigureDisplay(currentWidth, currentHeight, currentDpi, rotation)
+            reconfigureDisplay()
         }.start()
     }
 
     private fun reconfigureDisplay(
-        targetW: Int = -1,
-        targetH: Int = -1,
-        targetDpi: Int = -1,
-        targetRotation: Int = -1,
+        requestedMax: Int? = null,
+        requestedFps: Int? = null,
+        requestedCodec: Byte? = null,
+        requestedBitrateKbps: Int? = null,
         forceReconfig: Boolean = false
     ) {
         synchronized(reconfigLock) {
@@ -419,7 +428,7 @@ class ScreenCaptureService : Service() {
 
             val dm = displayManager ?: return
             val defaultDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return
-            val rotation = if (targetRotation >= 0) targetRotation else defaultDisplay.rotation
+            val rotation = defaultDisplay.rotation
 
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
@@ -427,18 +436,29 @@ class ScreenCaptureService : Service() {
 
             val physW = metrics.widthPixels
             val physH = metrics.heightPixels
-            val newDpi = if (targetDpi > 0) targetDpi else metrics.densityDpi
+            val newDpi = if (currentDpi > 0) currentDpi else metrics.densityDpi
+
+            val effectiveMax = requestedMax ?: requestedMaxEdge
+            val effectiveFps = requestedFps ?: currentFps
+            val effectiveCodec = requestedCodec ?: currentCodec
+            val effectiveBitrateKbps = requestedBitrateKbps ?: currentBitrateKbps
 
             val isLandscape = (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270)
-            val requestedMax = if (targetW > 0 && targetH > 0) maxOf(targetW, targetH) else 0
             val (alignedW, alignedH) = VideoEncoder.computeAlignedDimensions(
                 physW = physW,
                 physH = physH,
-                requestedMaxEdge = requestedMax,
+                requestedMaxEdge = effectiveMax,
                 isLandscape = isLandscape
             )
 
-            if (!forceReconfig && alignedW == currentWidth && alignedH == currentHeight && rotation == currentRotation) {
+            if (!forceReconfig &&
+                alignedW == currentWidth &&
+                alignedH == currentHeight &&
+                rotation == currentRotation &&
+                effectiveFps == currentFps &&
+                effectiveCodec == currentCodec &&
+                effectiveBitrateKbps == currentBitrateKbps
+            ) {
                 return
             }
 
@@ -450,14 +470,18 @@ class ScreenCaptureService : Service() {
                 return
             }
 
+            var newEncoder: VideoEncoder? = null
+            var surfaceSwapped = false
+            val oldEncoder = videoEncoder
+
             try {
                 // 1. Prepare new video encoder with new dimensions / preset
-                val newEncoder = VideoEncoder(
+                newEncoder = VideoEncoder(
                     width = alignedW,
                     height = alignedH,
-                    fps = currentFps,
-                    bitrate = currentBitrateKbps * 1000,
-                    useHevc = (currentCodec == Protocol.CODEC_HEVC),
+                    fps = effectiveFps,
+                    bitrate = effectiveBitrateKbps * 1000,
+                    useHevc = (effectiveCodec == Protocol.CODEC_HEVC),
                     onStreamError = { errorReason ->
                         stopStreaming(errorReason)
                     }
@@ -467,34 +491,47 @@ class ScreenCaptureService : Service() {
                 // 2. Point existing virtual display to new surface & resize
                 virtualDisplay?.resize(alignedW, alignedH, newDpi)
                 virtualDisplay?.surface = newSurface
+                surfaceSwapped = true
 
-                // 3. Stop old video encoder
-                val oldEncoder = videoEncoder
+                // 3. Start streaming frames from the new encoder & request initial keyframe
+                newEncoder.startStreaming(out)
+                newEncoder.requestKeyframe()
+
+                // 4. Stop old video encoder only after new encoder is active and attached
                 oldEncoder?.stop()
 
-                // 4. Update state variables
+                // 5. Update state variables atomically under reconfigLock
                 videoEncoder = newEncoder
+                requestedMaxEdge = effectiveMax
                 currentWidth = alignedW
                 currentHeight = alignedH
                 currentDpi = newDpi
+                currentFps = effectiveFps
+                currentCodec = effectiveCodec
+                currentBitrateKbps = effectiveBitrateKbps
                 currentRotation = rotation
 
-                // 5. Send updated config info header & payload to PC so receiver updates buffer immediately
+                // 6. Send updated config info header & payload to PC so receiver updates buffer immediately
                 val configPayload = Protocol.serializeConfigInfo(
-                    alignedW, alignedH, newDpi, rotation, currentCodec, currentFps, currentBitrateKbps
+                    alignedW, alignedH, newDpi, rotation, effectiveCodec, effectiveFps, effectiveBitrateKbps
                 )
                 synchronized(out) {
                     Protocol.writeHeader(out, Protocol.TYPE_CONFIG_INFO, configPayload.size, System.currentTimeMillis())
                     out.write(configPayload)
                     out.flush()
                 }
-
-                // 6. Start streaming frames from the new encoder & request initial keyframe
-                newEncoder.startStreaming(out)
-                newEncoder.requestKeyframe()
-
             } catch (_: Exception) {
-                // Ignore transient rotation reconfig error
+                if (newEncoder != null && videoEncoder !== newEncoder) {
+                    if (surfaceSwapped) {
+                        try {
+                            oldEncoder?.getInputSurface()?.let { oldSurface ->
+                                virtualDisplay?.resize(currentWidth, currentHeight, currentDpi)
+                                virtualDisplay?.surface = oldSurface
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    try { newEncoder.stop() } catch (_: Exception) {}
+                }
             }
         }
     }

@@ -133,4 +133,16 @@ class ServerDiscoveryTest {
             responderThread.join(1000)
         }
     }
+
+    @Test
+    fun testBuildCandidateHostsKeepsPrimaryUsbBeforeSavedWifiIp() {
+        val usbFirst = ScreenCaptureService.buildCandidateHosts("127.0.0.1", "192.168.1.42")
+        assertEquals(listOf("127.0.0.1", "192.168.1.42"), usbFirst)
+
+        val wifiFirst = ScreenCaptureService.buildCandidateHosts("192.168.1.99", "192.168.1.42")
+        assertEquals(listOf("192.168.1.99", "192.168.1.42", "127.0.0.1"), wifiFirst)
+
+        val deduped = ScreenCaptureService.buildCandidateHosts("192.168.1.42", "192.168.1.42")
+        assertEquals(listOf("192.168.1.42", "127.0.0.1"), deduped)
+    }
 }
