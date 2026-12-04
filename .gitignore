@@ -12,5 +12,6 @@ local.properties
 .last_installed_time_*
 .installed_hash_*
 release/
+audiomobile/
 .worktrees/
 windows/native/
