@@ -50,5 +50,29 @@ namespace Suryacast.Core.Adb
             if (string.IsNullOrWhiteSpace(currentApkHash)) return false;
             return !string.Equals(currentApkHash, lastInstalledHash, StringComparison.OrdinalIgnoreCase);
         }
+
+        public static string? ParsePmPath(string? pmPathOutput)
+        {
+            if (string.IsNullOrWhiteSpace(pmPathOutput)) return null;
+
+            string? firstPath = null;
+            string[] lines = pmPathOutput.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string line in lines)
+            {
+                string trimmed = line.Trim();
+                if (!trimmed.StartsWith("package:", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string path = trimmed.Substring("package:".Length).Trim();
+                if (string.IsNullOrWhiteSpace(path))
+                    continue;
+
+                firstPath ??= path;
+                if (path.EndsWith("base.apk", StringComparison.OrdinalIgnoreCase))
+                    return path;
+            }
+
+            return firstPath;
+        }
     }
 }

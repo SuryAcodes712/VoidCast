@@ -75,6 +75,7 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var videoEncoder: VideoEncoder? = null
     private var audioEngine: AudioCaptureEngine? = null
+    private val adbAudioOverride = AtomicBoolean(false)
 
     private var socket: Socket? = null
     private var audioControlSocket: Socket? = null
@@ -164,6 +165,7 @@ class ScreenCaptureService : Service() {
     ) {
         if (isRunning.get() || dataIntent == null) return
         isRunning.set(true)
+        adbAudioOverride.set(false)
 
         currentWidth = width
         currentHeight = height
@@ -310,17 +312,8 @@ class ScreenCaptureService : Service() {
                 dm?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
 
                 // Start AAC-LC Audio Capture safely on dedicated audio socket (or main socket fallback)
-                try {
-                    val audioStream = dedicatedAudioSocket?.getOutputStream() ?: outputStream
-                    val audio = AudioCaptureEngine(
-                        onStreamError = { _ ->
-                            // Audio channel loss must never interrupt video streaming
-                        }
-                    )
-                    audio.startAacCapture(projection, audioStream)
-                    audioEngine = audio
-                } catch (_: Throwable) {
-                    // Audio playback capture blocked or unsupported; continue video stream
+                if (!adbAudioOverride.get()) {
+                    startCompanionAudioCapture(projection, dedicatedAudioSocket, outputStream)
                 }
 
                 // Listen for control frames (TYPE_KEYFRAME_REQUEST, TYPE_CONFIG_REQUEST, touch) on both sockets
@@ -381,6 +374,21 @@ class ScreenCaptureService : Service() {
                         }
                         Protocol.TYPE_CONTROL_TOUCH, Protocol.TYPE_CONTROL_KEY -> {
                             handleRemoteControlFrame(header.type, payload)
+                        }
+                        Protocol.TYPE_AUDIO_MODE -> {
+                            val useAdbAudio = payload.isNotEmpty() && payload[0] != 0.toByte()
+                            adbAudioOverride.set(useAdbAudio)
+                            if (useAdbAudio) {
+                                try { audioEngine?.stop() } catch (_: Throwable) {}
+                                audioEngine = null
+                            } else {
+                                val proj = mediaProjection
+                                val fallbackOut = try { socket?.getOutputStream() } catch (_: Exception) { null }
+                                val audioOut = audioControlSocket ?: null
+                                if (proj != null && audioEngine == null && fallbackOut != null) {
+                                    startCompanionAudioCapture(proj, audioOut, fallbackOut)
+                                }
+                            }
                         }
                     }
                 }
@@ -580,6 +588,7 @@ class ScreenCaptureService : Service() {
         try { socket?.close() } catch (_: Exception) {}
 
         audioEngine = null
+        adbAudioOverride.set(false)
         videoEncoder = null
         virtualDisplay = null
         mediaProjection = null
@@ -594,6 +603,33 @@ class ScreenCaptureService : Service() {
         stopSelf()
 
         stateListener?.onStreamingStopped(reason)
+    }
+
+    private fun startCompanionAudioCapture(
+        projection: MediaProjection,
+        dedicatedAudioSocket: Socket?,
+        fallbackStream: OutputStream
+    ) {
+        try {
+            val audioStream = try {
+                if (dedicatedAudioSocket != null && !dedicatedAudioSocket.isClosed) {
+                    dedicatedAudioSocket.getOutputStream()
+                } else {
+                    fallbackStream
+                }
+            } catch (_: Exception) {
+                fallbackStream
+            }
+            val audio = AudioCaptureEngine(
+                onStreamError = { _ ->
+                    // Audio channel loss must never interrupt video streaming
+                }
+            )
+            audio.startAacCapture(projection, audioStream)
+            audioEngine = audio
+        } catch (_: Throwable) {
+            // Audio playback capture blocked or unsupported; continue video stream
+        }
     }
 
     private fun createNotificationChannel() {

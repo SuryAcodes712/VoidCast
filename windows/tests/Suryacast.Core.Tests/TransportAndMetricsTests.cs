@@ -355,5 +355,112 @@ namespace Suryacast.Core.Tests
                 server.Stop();
             }
         }
+
+        [Fact]
+        public async Task TcpReceiverServer_DedicatedAdbAudioChannelSuppressesDuplicateCompanionAudioAndPreservesControl()
+        {
+            var server = new TcpReceiverServer(IPAddress.Loopback, 0, 0, adbAudioPort: 0);
+            var adbConnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var receivedTypes = new System.Collections.Concurrent.ConcurrentQueue<(byte Type, byte[] Payload)>();
+            var controlCommandReceived = new TaskCompletionSource<byte>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            server.OnAdbAudioStateChanged += connected =>
+            {
+                if (connected) adbConnected.TrySetResult(true);
+            };
+            server.OnFrameReceived += (header, payload) =>
+            {
+                receivedTypes.Enqueue((header.Type, payload));
+            };
+
+            await server.StartAsync();
+            try
+            {
+                int adbPort = server.AdbAudioPort;
+                int audioCtrlPort = server.AudioControlPort;
+                Assert.True(adbPort > 0);
+
+                // Connect companion audio/control socket and listen for SendAudioMode control frame
+                using var companionControlClient = new TcpClient();
+                await companionControlClient.ConnectAsync(IPAddress.Loopback, audioCtrlPort);
+                using var companionStream = companionControlClient.GetStream();
+
+                var ctrlDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (!server.IsAudioControlConnected && DateTime.UtcNow < ctrlDeadline)
+                {
+                    await Task.Delay(10);
+                }
+                Assert.True(server.IsAudioControlConnected);
+
+                // Connect dedicated ADB audio client
+                using var adbClient = new TcpClient();
+                await adbClient.ConnectAsync(IPAddress.Loopback, adbPort);
+                using var adbStream = adbClient.GetStream();
+
+                var connectedDone = await Task.WhenAny(adbConnected.Task, Task.Delay(3000));
+                Assert.Same(adbConnected.Task, connectedDone);
+                Assert.True(server.IsAdbAudioConnected);
+
+                // Send companion AAC frame (payload 0xAA) - must be suppressed while ADB audio is connected
+                byte[] companionAudio = new byte[] { 0xAA };
+                byte[] companionHdr = new byte[ProtocolConstants.HEADER_SIZE];
+                ProtocolSerializer.WriteHeader(companionHdr, new FrameHeader
+                {
+                    Magic = ProtocolConstants.MAGIC,
+                    Type = ProtocolConstants.TYPE_AUDIO_AAC,
+                    PayloadLength = companionAudio.Length,
+                    PtsTimestamp = 10
+                });
+                await companionStream.WriteAsync(companionHdr, 0, companionHdr.Length);
+                await companionStream.WriteAsync(companionAudio, 0, companionAudio.Length);
+                await companionStream.FlushAsync();
+
+                // Send ADB AAC frame (payload 0xBB) - must be dispatched
+                byte[] adbAudio = new byte[] { 0xBB };
+                byte[] adbHdr = new byte[ProtocolConstants.HEADER_SIZE];
+                ProtocolSerializer.WriteHeader(adbHdr, new FrameHeader
+                {
+                    Magic = ProtocolConstants.MAGIC,
+                    Type = ProtocolConstants.TYPE_AUDIO_AAC,
+                    PayloadLength = adbAudio.Length,
+                    PtsTimestamp = 20
+                });
+                await adbStream.WriteAsync(adbHdr, 0, adbHdr.Length);
+                await adbStream.WriteAsync(adbAudio, 0, adbAudio.Length);
+                await adbStream.FlushAsync();
+
+                // Control command (SendAudioMode) must still route to companion audioControl channel, not ADB audio socket
+                Assert.True(server.SendAudioMode(true));
+
+                var readCtrlTask = Task.Run(() =>
+                {
+                    bool ok = ProtocolSerializer.ReadHeader(companionStream, out var ctrlHdr);
+                    int modeByte = companionStream.ReadByte();
+                    return (ok, ctrlHdr, modeByte);
+                });
+                var ctrlReadCompleted = await Task.WhenAny(readCtrlTask, Task.Delay(3000));
+                Assert.Same(readCtrlTask, ctrlReadCompleted);
+                var (ok, ctrlHdr, modeByte) = await readCtrlTask;
+                Assert.True(ok);
+                Assert.Equal(ProtocolConstants.TYPE_AUDIO_MODE, ctrlHdr.Type);
+                Assert.Equal(1, ctrlHdr.PayloadLength);
+                Assert.Equal(1, modeByte);
+                controlCommandReceived.TrySetResult(ctrlHdr.Type);
+
+                // Allow async receive loop to deliver the ADB frame
+                var frameDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (receivedTypes.IsEmpty && DateTime.UtcNow < frameDeadline)
+                {
+                    await Task.Delay(10);
+                }
+                var items = receivedTypes.ToArray();
+                Assert.Contains(items, x => x.Type == ProtocolConstants.TYPE_AUDIO_AAC && x.Payload.Length == 1 && x.Payload[0] == 0xBB);
+                Assert.DoesNotContain(items, x => x.Type == ProtocolConstants.TYPE_AUDIO_AAC && x.Payload.Length == 1 && x.Payload[0] == 0xAA);
+            }
+            finally
+            {
+                server.Stop();
+            }
+        }
     }
 }

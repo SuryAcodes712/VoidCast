@@ -1,6 +1,7 @@
 package com.suryacast.companion
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -102,9 +103,43 @@ class AudioCaptureEngine(
             return
         }
 
+        startWithAudioRecord(record, outputStream)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startRemoteSubmixCapture(shellContext: Context?, outputStream: OutputStream): Boolean {
+        if (isRecording.get()) return false
+
+        val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
+        if (minBufferSize <= 0) return false
+        val bufferSize = maxOf(minBufferSize * 2, 8192)
+
+        val audioFormat = AudioFormat.Builder()
+            .setEncoding(AUDIO_FORMAT)
+            .setSampleRate(SAMPLE_RATE)
+            .setChannelMask(CHANNEL_CONFIG)
+            .build()
+
+        val record: AudioRecord = try {
+            val builder = AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && shellContext != null) {
+                builder.setContext(shellContext)
+            }
+            builder.build()
+        } catch (_: Throwable) {
+            return false
+        }
+
+        return startWithAudioRecord(record, outputStream)
+    }
+
+    private fun startWithAudioRecord(record: AudioRecord, outputStream: OutputStream): Boolean {
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             try { record.release() } catch (_: Exception) {}
-            return
+            return false
         }
 
         val codec: MediaCodec = try {
@@ -123,7 +158,7 @@ class AudioCaptureEngine(
             }
         } catch (_: Throwable) {
             try { record.release() } catch (_: Exception) {}
-            return
+            return false
         }
 
         audioRecord = record
@@ -133,7 +168,7 @@ class AudioCaptureEngine(
             record.startRecording()
         } catch (_: Throwable) {
             stop()
-            return
+            return false
         }
 
         isRecording.set(true)
@@ -207,6 +242,7 @@ class AudioCaptureEngine(
             priority = Thread.NORM_PRIORITY
             start()
         }
+        return true
     }
 
     private var adtsPacketBuffer = ByteArray(4096)

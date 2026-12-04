@@ -78,5 +78,33 @@ namespace Suryacast.Core.Tests
 
             Assert.True(needsInstall);
         }
+
+        [Fact]
+        public void ParsePmPath_ReturnsBaseApkPath()
+        {
+            string pmOut = "package:/data/app/~~abc123/com.suryacast.companion-xyz==/split_config.arm64_v8a.apk\r\n" +
+                           "package:/data/app/~~abc123/com.suryacast.companion-xyz==/base.apk\r\n";
+
+            string? path = AdbParser.ParsePmPath(pmOut);
+
+            Assert.Equal("/data/app/~~abc123/com.suryacast.companion-xyz==/base.apk", path);
+        }
+
+        [Fact]
+        public void ParsePmPath_ReturnsNullWhenEmptyOrMissing()
+        {
+            Assert.Null(AdbParser.ParsePmPath(""));
+            Assert.Null(AdbParser.ParsePmPath("Error: unknown package"));
+        }
+
+        [Fact]
+        public void BuildShellCommand_FormatsAppProcessInvocation()
+        {
+            string cmd = AdbAudioBridge.BuildShellCommand(" /data/app/base.apk ", 7002);
+
+            Assert.Equal(
+                "CLASSPATH=/data/app/base.apk app_process / com.suryacast.companion.AdbAudioServer 127.0.0.1 7002",
+                cmd);
+        }
     }
 }

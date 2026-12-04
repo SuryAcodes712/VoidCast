@@ -17,6 +17,7 @@ namespace Suryacast.Core.Protocol
         public const byte TYPE_CONTROL_KEY      = 0x11; // Navigation Key events (Back, Home, Recents, etc.)
         public const byte TYPE_CONFIG_REQUEST   = 0x12; // Dynamic Reconfiguration from PC
         public const byte TYPE_KEYFRAME_REQUEST = 0x13; // Request immediate IDR/sync frame from encoder
+        public const byte TYPE_AUDIO_MODE       = 0x14; // Toggle companion audio capture when ADB audio is active
 
         // Codec Constants
         public const byte CODEC_H264 = 0x01;

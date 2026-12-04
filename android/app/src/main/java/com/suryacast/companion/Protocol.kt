@@ -19,6 +19,7 @@ object Protocol {
     const val TYPE_CONTROL_KEY: Byte = 0x11
     const val TYPE_CONFIG_REQUEST: Byte = 0x12
     const val TYPE_KEYFRAME_REQUEST: Byte = 0x13
+    const val TYPE_AUDIO_MODE: Byte = 0x14
 
     // Codec Constants
     const val CODEC_H264: Byte = 0x01

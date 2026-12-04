@@ -12,33 +12,50 @@ namespace Suryacast.Core.Transport
 {
     public class TcpReceiverServer
     {
+        private enum StreamChannel
+        {
+            Video,
+            AudioControl,
+            AdbAudio
+        }
+
         private readonly IPAddress _ipAddress;
         private readonly int _port;
         private TcpListener? _listener;
         private TcpListener? _audioControlListener;
+        private TcpListener? _adbAudioListener;
         private CancellationTokenSource? _cts;
         private volatile TcpClient? _currentClient;
         private volatile NetworkStream? _currentStream;
         private volatile TcpClient? _audioControlClient;
         private volatile NetworkStream? _audioControlStream;
+        private volatile TcpClient? _adbAudioClient;
         private readonly object _sendLock = new object();
 
         public int AudioControlPort { get; private set; }
+        public int AdbAudioPort { get; private set; }
         public StreamMetrics Metrics { get; } = new StreamMetrics();
         public bool IsRunning { get; private set; }
         public bool IsClientConnected => _currentClient?.Connected == true;
         public bool IsAudioControlConnected => _audioControlClient?.Connected == true;
+        public bool IsAdbAudioConnected => _adbAudioClient?.Connected == true;
 
         public event Action<TcpClient>? OnClientConnected;
         public event Action? OnClientDisconnected;
+        public event Action<bool>? OnAdbAudioStateChanged;
         public event Action<FrameHeader, byte[]>? OnFrameReceived;
         public event Action<Exception>? OnError;
 
-        public TcpReceiverServer(IPAddress ipAddress, int port = ProtocolConstants.DEFAULT_PORT, int? audioControlPort = null)
+        public TcpReceiverServer(
+            IPAddress ipAddress,
+            int port = ProtocolConstants.DEFAULT_PORT,
+            int? audioControlPort = null,
+            int? adbAudioPort = null)
         {
             _ipAddress = ipAddress;
             _port = port;
             AudioControlPort = audioControlPort ?? (port > 2 ? port - 2 : 0);
+            AdbAudioPort = adbAudioPort ?? -1;
         }
 
         public async Task StartAsync()
@@ -51,9 +68,17 @@ namespace Suryacast.Core.Transport
             {
                 _audioControlListener = StartListener(_ipAddress, AudioControlPort);
                 AudioControlPort = ((IPEndPoint)_audioControlListener.LocalEndpoint).Port;
+
+                if (AdbAudioPort >= 0)
+                {
+                    _adbAudioListener = StartListener(_ipAddress, AdbAudioPort);
+                    AdbAudioPort = ((IPEndPoint)_adbAudioListener.LocalEndpoint).Port;
+                }
             }
             catch
             {
+                try { _audioControlListener?.Stop(); } catch {}
+                _audioControlListener = null;
                 try { _listener.Stop(); } catch {}
                 _listener = null;
                 _cts.Dispose();
@@ -64,8 +89,12 @@ namespace Suryacast.Core.Transport
             IsRunning = true;
 
             CancellationToken token = _cts.Token;
-            _ = Task.Run(() => AcceptLoopAsync(_listener, isAudioControl: false, token), token);
-            _ = Task.Run(() => AcceptLoopAsync(_audioControlListener, isAudioControl: true, token), token);
+            _ = Task.Run(() => AcceptLoopAsync(_listener, StreamChannel.Video, token), token);
+            _ = Task.Run(() => AcceptLoopAsync(_audioControlListener, StreamChannel.AudioControl, token), token);
+            if (_adbAudioListener != null)
+            {
+                _ = Task.Run(() => AcceptLoopAsync(_adbAudioListener, StreamChannel.AdbAudio, token), token);
+            }
             await Task.CompletedTask;
         }
 
@@ -108,10 +137,15 @@ namespace Suryacast.Core.Transport
             _audioControlClient = null;
             _audioControlStream = null;
 
+            CloseClientQuietly(stream: null, _adbAudioClient);
+            _adbAudioClient = null;
+
             try { _listener?.Stop(); } catch {}
             try { _audioControlListener?.Stop(); } catch {}
+            try { _adbAudioListener?.Stop(); } catch {}
             _listener = null;
             _audioControlListener = null;
+            _adbAudioListener = null;
 
             _cts?.Dispose();
             _cts = null;
@@ -119,7 +153,7 @@ namespace Suryacast.Core.Transport
             Metrics.Reset();
         }
 
-        private async Task AcceptLoopAsync(TcpListener listener, bool isAudioControl, CancellationToken token)
+        private async Task AcceptLoopAsync(TcpListener listener, StreamChannel channel, CancellationToken token)
         {
             while (!token.IsCancellationRequested)
             {
@@ -130,25 +164,38 @@ namespace Suryacast.Core.Transport
                     client.ReceiveBufferSize = 128 * 1024; // 128KB low-latency socket buffer (prevents bufferbloat delay accumulation)
 
                     var stream = client.GetStream();
-                    if (isAudioControl)
+                    switch (channel)
                     {
-                        var previousClient = _audioControlClient;
-                        var previousStream = _audioControlStream;
-                        _audioControlClient = client;
-                        _audioControlStream = stream;
-                        CloseClientQuietly(previousStream, previousClient);
-                    }
-                    else
-                    {
-                        var previousClient = _currentClient;
-                        var previousStream = _currentStream;
-                        _currentClient = client;
-                        _currentStream = stream;
-                        CloseClientQuietly(previousStream, previousClient);
-                        OnClientConnected?.Invoke(client);
+                        case StreamChannel.AudioControl:
+                        {
+                            var previousClient = _audioControlClient;
+                            var previousStream = _audioControlStream;
+                            _audioControlClient = client;
+                            _audioControlStream = stream;
+                            CloseClientQuietly(previousStream, previousClient);
+                            break;
+                        }
+                        case StreamChannel.AdbAudio:
+                        {
+                            var previousClient = _adbAudioClient;
+                            _adbAudioClient = client;
+                            CloseClientQuietly(stream: null, previousClient);
+                            OnAdbAudioStateChanged?.Invoke(true);
+                            break;
+                        }
+                        default:
+                        {
+                            var previousClient = _currentClient;
+                            var previousStream = _currentStream;
+                            _currentClient = client;
+                            _currentStream = stream;
+                            CloseClientQuietly(previousStream, previousClient);
+                            OnClientConnected?.Invoke(client);
+                            break;
+                        }
                     }
 
-                    _ = Task.Run(() => ProcessClientStreamAsync(client, stream, isAudioControl, token), token);
+                    _ = Task.Run(() => ProcessClientStreamAsync(client, stream, channel, token), token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -164,7 +211,7 @@ namespace Suryacast.Core.Transport
             }
         }
 
-        private async Task ProcessClientStreamAsync(TcpClient client, NetworkStream stream, bool isAudioControl, CancellationToken token)
+        private async Task ProcessClientStreamAsync(TcpClient client, NetworkStream stream, StreamChannel channel, CancellationToken token)
         {
             byte[] headerBuffer = new byte[ProtocolConstants.HEADER_SIZE];
             byte[]? stagingBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
@@ -212,6 +259,13 @@ namespace Suryacast.Core.Transport
                             break;
                         }
 
+                        bool isAudioFrame = header.Type == ProtocolConstants.TYPE_AUDIO_AAC ||
+                                            header.Type == ProtocolConstants.TYPE_AUDIO_DATA;
+                        if (isAudioFrame && channel != StreamChannel.AdbAudio && IsAdbAudioConnected)
+                        {
+                            continue;
+                        }
+
                         framePayload = new byte[header.PayloadLength];
                         Buffer.BlockCopy(stagingBuffer, 0, framePayload, 0, header.PayloadLength);
                     }
@@ -236,25 +290,36 @@ namespace Suryacast.Core.Transport
 
                 CloseClientQuietly(stream, client);
 
-                if (isAudioControl)
+                switch (channel)
                 {
-                    if (_audioControlClient == client)
-                    {
-                        _audioControlClient = null;
-                        _audioControlStream = null;
-                    }
-                }
-                else
-                {
-                    if (_currentClient == client)
-                    {
-                        _currentClient = null;
-                        _currentStream = null;
-                        if (IsRunning)
+                    case StreamChannel.AudioControl:
+                        if (_audioControlClient == client)
                         {
-                            OnClientDisconnected?.Invoke();
+                            _audioControlClient = null;
+                            _audioControlStream = null;
                         }
-                    }
+                        break;
+                    case StreamChannel.AdbAudio:
+                        if (_adbAudioClient == client)
+                        {
+                            _adbAudioClient = null;
+                            if (IsRunning)
+                            {
+                                OnAdbAudioStateChanged?.Invoke(false);
+                            }
+                        }
+                        break;
+                    default:
+                        if (_currentClient == client)
+                        {
+                            _currentClient = null;
+                            _currentStream = null;
+                            if (IsRunning)
+                            {
+                                OnClientDisconnected?.Invoke();
+                            }
+                        }
+                        break;
                 }
             }
         }
@@ -319,6 +384,11 @@ namespace Suryacast.Core.Transport
         public bool SendKeyframeRequest()
         {
             return SendFrame(ProtocolConstants.TYPE_KEYFRAME_REQUEST, Array.Empty<byte>());
+        }
+
+        public bool SendAudioMode(bool useAdbAudio)
+        {
+            return SendFrame(ProtocolConstants.TYPE_AUDIO_MODE, new[] { useAdbAudio ? (byte)1 : (byte)0 });
         }
     }
 }

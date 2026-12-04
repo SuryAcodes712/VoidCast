@@ -144,6 +144,7 @@ class ProtocolTest {
     fun testProtocolConstantsAndPayloadBounds() {
         assertEquals(0x06.toByte(), Protocol.TYPE_AUDIO_AAC)
         assertEquals(0x13.toByte(), Protocol.TYPE_KEYFRAME_REQUEST)
+        assertEquals(0x14.toByte(), Protocol.TYPE_AUDIO_MODE)
         assertEquals(8886, Protocol.DEFAULT_AUDIO_CONTROL_PORT)
         assertEquals(8887, Protocol.DEFAULT_DISCOVERY_PORT)
 
