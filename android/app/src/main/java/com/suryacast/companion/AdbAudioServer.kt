@@ -19,12 +19,44 @@ import java.util.concurrent.CountDownLatch
  */
 object AdbAudioServer {
 
-    private class ShellFakeContext : ContextWrapper(null) {
+    private fun bootstrapShellBaseContext(): Context? {
+        return try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val activityThread = try {
+                atClass.getDeclaredMethod("systemMain").invoke(null)
+            } catch (_: Throwable) {
+                try {
+                    atClass.getDeclaredMethod("currentActivityThread").invoke(null)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            val systemContext = activityThread?.let {
+                atClass.getDeclaredMethod("getSystemContext").invoke(it) as? Context
+            } ?: return null
+
+            try {
+                systemContext.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
+            } catch (_: Throwable) {
+                systemContext
+            }
+        } catch (t: Throwable) {
+            System.err.println("Warning: ActivityThread bootstrap failed: ${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
+
+    private class ShellFakeContext(base: Context?) : ContextWrapper(base) {
         private val shellAttributionSource: Any? =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                AttributionSource.Builder(Process.myUid())
-                    .setPackageName("com.android.shell")
-                    .build()
+                val baseSource = try { base?.attributionSource } catch (_: Throwable) { null }
+                if (baseSource != null && baseSource.packageName == "com.android.shell") {
+                    baseSource
+                } else {
+                    AttributionSource.Builder(Process.myUid())
+                        .setPackageName("com.android.shell")
+                        .build()
+                }
             } else {
                 null
             }
@@ -34,6 +66,8 @@ object AdbAudioServer {
         override fun getOpPackageName(): String = "com.android.shell"
 
         override fun getApplicationContext(): Context = this
+
+        override fun getDeviceId(): Int = 0
 
         @RequiresApi(Build.VERSION_CODES.S)
         override fun getAttributionSource(): AttributionSource {
@@ -84,7 +118,7 @@ object AdbAudioServer {
             socket = s
 
             val out: OutputStream = s.getOutputStream()
-            val shellContext = ShellFakeContext()
+            val shellContext = ShellFakeContext(bootstrapShellBaseContext())
             val captureEngine = AudioCaptureEngine(
                 onStreamError = { _ ->
                     doneLatch.countDown()
@@ -92,6 +126,8 @@ object AdbAudioServer {
             )
             engine = captureEngine
 
+            // 1. Prefer REMOTE_SUBMIX with shell ActivityThread context (works Android 10-16 and mutes phone speaker)
+            var methodLabel = "REMOTE_SUBMIX"
             var started = captureEngine.startRemoteSubmixCapture(shellContext, out)
             if (!started && Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
                 // Android 11 foreground shell workaround before retrying REMOTE_SUBMIX
@@ -103,15 +139,20 @@ object AdbAudioServer {
                 } catch (_: Throwable) {}
                 started = captureEngine.startRemoteSubmixCapture(shellContext, out)
             }
+            // 2. Fallback to AudioPolicy playback capture (ROUTE_FLAG_LOOP_BACK)
+            if (!started) {
+                methodLabel = "AudioPolicy"
+                started = captureEngine.startAudioPolicyPlaybackCapture(shellContext, out)
+            }
 
             if (!started) {
-                System.err.println("ERROR: Failed to initialize REMOTE_SUBMIX AudioRecord under shell uid=${Process.myUid()} on SDK=${Build.VERSION.SDK_INT}")
+                System.err.println("ERROR: Failed to start ADB playback/submix capture under shell uid=${Process.myUid()} on SDK=${Build.VERSION.SDK_INT}")
                 try { s.close() } catch (_: Throwable) {}
                 System.exit(2)
                 return
             }
 
-            println("READY: AdbAudioServer streaming REMOTE_SUBMIX AAC-LC 256kbps to $host:$port")
+            println("READY: AdbAudioServer streaming $methodLabel AAC-LC 256kbps to $host:$port")
             System.out.flush()
             doneLatch.await()
         } catch (t: Throwable) {

@@ -58,6 +58,7 @@ class AudioCaptureEngine(
     private var aacCodec: MediaCodec? = null
     private val isRecording = AtomicBoolean(false)
     private var workerThread: Thread? = null
+    private var onStopCleanup: (() -> Unit)? = null
 
     fun startCapture(mediaProjection: MediaProjection?, outputStream: OutputStream) {
         startAacCapture(mediaProjection, outputStream)
@@ -106,12 +107,113 @@ class AudioCaptureEngine(
         startWithAudioRecord(record, outputStream)
     }
 
+    /**
+     * Captures device playback audio via Android's hidden AudioPolicy loopback API (`ROUTE_FLAG_LOOP_BACK`),
+     * matching `scrcpy --audio-source=playback`: redirects media/game audio to the returned sink
+     * and keeps the phone speaker silent. Requires shell (`uid=2000`) with MODIFY_AUDIO_ROUTING.
+     */
+    fun startAudioPolicyPlaybackCapture(shellContext: Context, outputStream: OutputStream): Boolean {
+        if (isRecording.get()) return false
+
+        var registeredAudioManager: Any? = null
+        var registeredPolicy: Any? = null
+        var policyClass: Class<*>? = null
+
+        fun cleanupPolicy() {
+            val am = registeredAudioManager ?: return
+            val pol = registeredPolicy ?: return
+            val pCls = policyClass ?: return
+            registeredAudioManager = null
+            registeredPolicy = null
+            try {
+                am.javaClass.getMethod("unregisterAudioPolicy", pCls).invoke(am, pol)
+            } catch (_: Throwable) {
+                try {
+                    am.javaClass.getMethod("unregisterAudioPolicyAsync", pCls).invoke(am, pol)
+                } catch (_: Throwable) {}
+            }
+        }
+
+        try {
+            val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
+            val mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
+            val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val pCls = Class.forName("android.media.audiopolicy.AudioPolicy")
+            val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            policyClass = pCls
+
+            val ruleMatchUsage = mixingRuleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+            val routeFlagLoopBack = mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+
+            val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
+            val addRuleMethod = mixingRuleBuilderClass.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
+            for (usage in intArrayOf(
+                AudioAttributes.USAGE_MEDIA,
+                AudioAttributes.USAGE_GAME,
+                AudioAttributes.USAGE_UNKNOWN
+            )) {
+                val attr = AudioAttributes.Builder().setUsage(usage).build()
+                addRuleMethod.invoke(ruleBuilder, attr, ruleMatchUsage)
+            }
+            val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
+
+            val outFormat = AudioFormat.Builder()
+                .setEncoding(AUDIO_FORMAT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build()
+
+            val mixBuilder = mixBuilderClass.getConstructor(mixingRuleClass).newInstance(mixingRule)
+            mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, outFormat)
+            mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeFlagLoopBack)
+            val audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder)
+
+            val policyBuilder = policyBuilderClass.getConstructor(Context::class.java).newInstance(shellContext)
+            policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, audioMix)
+            val audioPolicy = policyBuilderClass.getMethod("build").invoke(policyBuilder)!!
+
+            val audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE)
+                ?: throw IllegalStateException("Context.getSystemService(AUDIO_SERVICE) returned null")
+
+            val regResult = audioManager.javaClass
+                .getMethod("registerAudioPolicy", pCls)
+                .invoke(audioManager, audioPolicy) as Int
+            if (regResult != 0) {
+                throw IllegalStateException("registerAudioPolicy returned error code $regResult")
+            }
+
+            registeredAudioManager = audioManager
+            registeredPolicy = audioPolicy
+
+            val record = pCls.getMethod("createAudioRecordSink", mixClass)
+                .invoke(audioPolicy, audioMix) as? AudioRecord
+                ?: throw IllegalStateException("createAudioRecordSink returned null")
+
+            val started = startWithAudioRecord(record, outputStream) {
+                cleanupPolicy()
+            }
+            if (!started) {
+                cleanupPolicy()
+            }
+            return started
+        } catch (t: Throwable) {
+            System.err.println("AudioPolicy playback capture failed: ${t.javaClass.simpleName}: ${t.message}")
+            t.printStackTrace(System.err)
+            cleanupPolicy()
+            return false
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun startRemoteSubmixCapture(shellContext: Context?, outputStream: OutputStream): Boolean {
         if (isRecording.get()) return false
 
         val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
-        if (minBufferSize <= 0) return false
+        if (minBufferSize <= 0) {
+            System.err.println("REMOTE_SUBMIX getMinBufferSize returned $minBufferSize")
+            return false
+        }
         val bufferSize = maxOf(minBufferSize * 2, 8192)
 
         val audioFormat = AudioFormat.Builder()
@@ -129,15 +231,22 @@ class AudioCaptureEngine(
                 builder.setContext(shellContext)
             }
             builder.build()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            System.err.println("REMOTE_SUBMIX AudioRecord.Builder failed: ${t.javaClass.simpleName}: ${t.message}")
+            t.printStackTrace(System.err)
             return false
         }
 
         return startWithAudioRecord(record, outputStream)
     }
 
-    private fun startWithAudioRecord(record: AudioRecord, outputStream: OutputStream): Boolean {
+    private fun startWithAudioRecord(
+        record: AudioRecord,
+        outputStream: OutputStream,
+        extraCleanup: (() -> Unit)? = null
+    ): Boolean {
         if (record.state != AudioRecord.STATE_INITIALIZED) {
+            System.err.println("AudioRecord not initialized (state=${record.state})")
             try { record.release() } catch (_: Exception) {}
             return false
         }
@@ -156,17 +265,23 @@ class AudioCaptureEngine(
                 configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 start()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            System.err.println("AAC MediaCodec init failed: ${t.javaClass.simpleName}: ${t.message}")
+            t.printStackTrace(System.err)
             try { record.release() } catch (_: Exception) {}
             return false
         }
 
         audioRecord = record
         aacCodec = codec
+        onStopCleanup = extraCleanup
 
         try {
             record.startRecording()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            System.err.println("AudioRecord.startRecording failed: ${t.javaClass.simpleName}: ${t.message}")
+            t.printStackTrace(System.err)
+            onStopCleanup = null
             stop()
             return false
         }
@@ -329,5 +444,11 @@ class AudioCaptureEngine(
             aacCodec?.release()
         } catch (_: Exception) {}
         aacCodec = null
+
+        val extraCleanup = onStopCleanup
+        onStopCleanup = null
+        try {
+            extraCleanup?.invoke()
+        } catch (_: Throwable) {}
     }
 }

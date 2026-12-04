@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Suryacast.Core.Protocol;
@@ -145,8 +146,24 @@ namespace Suryacast.Core.Adb
             }
         }
 
+        private const string RemoteTempApkPath = "/data/local/tmp/suryacast-audio.apk";
+
         private async Task<string?> EnsureCompanionApkPathAsync(string serial, IProgress<string>? status)
         {
+            // Pushing local APK to /data/local/tmp works like scrcpy-server even when OEMs restrict `adb install`
+            string? localApkPath = _adbService.FindApkPath();
+            if (!string.IsNullOrEmpty(localApkPath) && File.Exists(localApkPath))
+            {
+                status?.Report("Syncing ADB audio helper to phone...");
+                var (pushCode, _, _) = await _adbService
+                    .RunAdbCommandAsync($"-s {serial} push \"{localApkPath}\" {RemoteTempApkPath}")
+                    .ConfigureAwait(false);
+                if (pushCode == 0)
+                {
+                    return RemoteTempApkPath;
+                }
+            }
+
             string? apkPath = await QueryPmPathAsync(serial).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(apkPath))
                 return apkPath;
@@ -156,7 +173,7 @@ namespace Suryacast.Core.Adb
             apkPath = await QueryPmPathAsync(serial).ConfigureAwait(false);
             if (string.IsNullOrEmpty(apkPath))
             {
-                status?.Report("ADB Audio: Companion app must be installed on the phone first.");
+                status?.Report("ADB Audio: Companion app/APK could not be staged on the phone.");
             }
             return apkPath;
         }
