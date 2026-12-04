@@ -31,6 +31,33 @@ object AdbAudioServer {
                     null
                 }
             }
+
+            // Populate mBoundApplication.appInfo so internal AOSP calls (AudioPolicy.createAudioRecordSink)
+            // resolve ActivityThread.currentOpPackageName() == "com.android.shell" instead of "android".
+            if (activityThread != null) {
+                try {
+                    val appBindDataClass = Class.forName("android.app.ActivityThread\$AppBindData")
+                    val bindDataCtor = appBindDataClass.getDeclaredConstructor()
+                    bindDataCtor.isAccessible = true
+                    val bindData = bindDataCtor.newInstance()
+
+                    val appInfo = android.content.pm.ApplicationInfo().apply {
+                        packageName = "com.android.shell"
+                        processName = "com.android.shell"
+                        uid = Process.myUid()
+                    }
+                    val appInfoField = appBindDataClass.getDeclaredField("appInfo")
+                    appInfoField.isAccessible = true
+                    appInfoField.set(bindData, appInfo)
+
+                    val boundAppField = atClass.getDeclaredField("mBoundApplication")
+                    boundAppField.isAccessible = true
+                    boundAppField.set(activityThread, bindData)
+                } catch (t: Throwable) {
+                    System.err.println("Warning: fillAppInfo failed: ${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+
             val systemContext = activityThread?.let {
                 atClass.getDeclaredMethod("getSystemContext").invoke(it) as? Context
             } ?: return null
