@@ -99,4 +99,18 @@ class EncoderAndAudioHelpersTest {
         )
         assertArrayEquals(intArrayOf(2, 3), AudioCaptureEngine.VOICE_COMM_PLAYBACK_USAGES)
     }
+
+    @Test
+    fun testComputeIsLandscapeUsesPhysicalRotationAndDimensionsWithoutVirtualDisplayPoisoning() {
+        // Portrait phone (rotation 0 or 180 with portrait display metrics)
+        assertFalse(ScreenCaptureService.computeIsLandscape(android.view.Surface.ROTATION_0, 1220, 2712))
+        assertFalse(ScreenCaptureService.computeIsLandscape(android.view.Surface.ROTATION_180, 1220, 2712))
+
+        // Landscape via rotation 90 / 270 even if display metrics have not flipped yet
+        assertTrue(ScreenCaptureService.computeIsLandscape(android.view.Surface.ROTATION_90, 1220, 2712))
+        assertTrue(ScreenCaptureService.computeIsLandscape(android.view.Surface.ROTATION_270, 2712, 1220))
+
+        // Landscape via natural width > height at rotation 0
+        assertTrue(ScreenCaptureService.computeIsLandscape(android.view.Surface.ROTATION_0, 2712, 1220))
+    }
 }

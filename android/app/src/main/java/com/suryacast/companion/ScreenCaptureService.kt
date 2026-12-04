@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
@@ -16,6 +17,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import androidx.core.app.NotificationCompat
@@ -69,6 +71,13 @@ class ScreenCaptureService : Service() {
                 "127.0.0.1"
             ).distinct()
         }
+
+        fun computeIsLandscape(rotation: Int, physW: Int, physH: Int): Boolean {
+            if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+                return true
+            }
+            return physW > physH
+        }
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -95,6 +104,9 @@ class ScreenCaptureService : Service() {
 
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingRotationRunnable: Runnable? = null
+    private var orientationWatchdogRunnable: Runnable? = null
     private val reconfigLock = Any()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -260,10 +272,9 @@ class ScreenCaptureService : Service() {
                     }
 
                     override fun onCapturedContentResize(width: Int, height: Int) {
-                        val capturedLandscape: Boolean? = if (width > 0 && height > 0) width > height else null
-                        checkAndHandleDisplayRotation(capturedLandscape)
+                        scheduleOrientationCheck(delayMs = 120L)
                     }
-                }, Handler(Looper.getMainLooper()))
+                }, mainHandler)
 
                 // Prepare Video Encoder
                 val encoder = VideoEncoder(
@@ -299,17 +310,20 @@ class ScreenCaptureService : Service() {
                 connectedHost = resolvedHost
                 stateListener?.onStreamingStarted(resolvedHost, port)
 
-                // Register display listener to detect screen rotation automatically
+                // Register display listener + periodic orientation watchdog to catch all rotation transitions
                 displayListener = object : DisplayManager.DisplayListener {
                     override fun onDisplayAdded(displayId: Int) {}
                     override fun onDisplayRemoved(displayId: Int) {}
                     override fun onDisplayChanged(displayId: Int) {
                         if (displayId == Display.DEFAULT_DISPLAY) {
-                            checkAndHandleDisplayRotation()
+                            scheduleOrientationCheck(delayMs = 120L)
                         }
                     }
                 }
-                dm?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+                dm?.registerDisplayListener(displayListener, mainHandler)
+                startOrientationWatchdog()
+                // Also immediately align VirtualDisplay if rotation changed between consent dialog and startup
+                scheduleOrientationCheck(delayMs = 150L)
 
                 // Start AAC-LC Audio Capture safely on dedicated audio socket (or main socket fallback)
                 if (!adbAudioOverride.get()) {
@@ -422,24 +436,67 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun checkAndHandleDisplayRotation(capturedIsLandscape: Boolean? = null) {
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isRunning.get()) {
+            scheduleOrientationCheck(delayMs = 120L)
+        }
+    }
+
+    private fun resolveDisplayLandscape(display: Display, metrics: DisplayMetrics): Boolean {
+        return computeIsLandscape(display.rotation, metrics.widthPixels, metrics.heightPixels)
+    }
+
+    private fun scheduleOrientationCheck(delayMs: Long = 120L) {
+        if (!isRunning.get()) return
+        mainHandler.post {
+            if (!isRunning.get()) return@post
+            pendingRotationRunnable?.let { mainHandler.removeCallbacks(it) }
+            val runnable = Runnable {
+                Thread {
+                    checkAndHandleDisplayRotation()
+                }.start()
+            }
+            pendingRotationRunnable = runnable
+            mainHandler.postDelayed(runnable, delayMs)
+        }
+    }
+
+    private fun startOrientationWatchdog() {
+        mainHandler.post {
+            if (!isRunning.get()) return@post
+            orientationWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+            val watchdog = object : Runnable {
+                override fun run() {
+                    if (!isRunning.get()) return
+                    Thread {
+                        checkAndHandleDisplayRotation()
+                    }.start()
+                    mainHandler.postDelayed(this, 450L)
+                }
+            }
+            orientationWatchdogRunnable = watchdog
+            mainHandler.postDelayed(watchdog, 450L)
+        }
+    }
+
+    private fun checkAndHandleDisplayRotation() {
         if (!isRunning.get()) return
 
         val dm = displayManager ?: return
         val defaultDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return
         val rotation = defaultDisplay.rotation
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        defaultDisplay.getRealMetrics(metrics)
+        val isLandscape = resolveDisplayLandscape(defaultDisplay, metrics)
 
         val rotationChanged = rotation != currentRotation
-        val orientationChanged = capturedIsLandscape != null && capturedIsLandscape != currentIsLandscape
+        val orientationChanged = isLandscape != (currentWidth > currentHeight)
 
         if (!rotationChanged && !orientationChanged) return
 
-        Thread {
-            try {
-                Thread.sleep(80) // Allow system orientation transition animation to finish
-            } catch (_: InterruptedException) {}
-            reconfigureDisplay(overrideLandscape = capturedIsLandscape)
-        }.start()
+        reconfigureDisplay()
     }
 
     private fun reconfigureDisplay(
@@ -447,8 +504,7 @@ class ScreenCaptureService : Service() {
         requestedFps: Int? = null,
         requestedCodec: Byte? = null,
         requestedBitrateKbps: Int? = null,
-        forceReconfig: Boolean = false,
-        overrideLandscape: Boolean? = null
+        forceReconfig: Boolean = false
     ) {
         synchronized(reconfigLock) {
             if (!isRunning.get()) return
@@ -470,8 +526,7 @@ class ScreenCaptureService : Service() {
             val effectiveCodec = requestedCodec ?: currentCodec
             val effectiveBitrateKbps = requestedBitrateKbps ?: currentBitrateKbps
 
-            val rotationLandscape = (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270)
-            val isLandscape = overrideLandscape ?: if (rotation != currentRotation) rotationLandscape else currentIsLandscape
+            val isLandscape = resolveDisplayLandscape(defaultDisplay, metrics)
             val (alignedW, alignedH) = VideoEncoder.computeAlignedDimensions(
                 physW = physW,
                 physH = physH,
@@ -479,7 +534,9 @@ class ScreenCaptureService : Service() {
                 isLandscape = isLandscape
             )
 
+            val orientationMismatch = isLandscape != (currentWidth > currentHeight)
             if (!forceReconfig &&
+                !orientationMismatch &&
                 alignedW == currentWidth &&
                 alignedH == currentHeight &&
                 effectiveFps == currentFps &&
@@ -490,6 +547,8 @@ class ScreenCaptureService : Service() {
                 currentIsLandscape = isLandscape
                 return
             }
+
+            Log.i("SuryacastCapture", "Reconfiguring display: rot=$rotation phys=${physW}x${physH} -> ${alignedW}x${alignedH} (was ${currentWidth}x${currentHeight})")
 
             val clientSocket = socket ?: return
             if (clientSocket.isClosed) return
@@ -518,8 +577,8 @@ class ScreenCaptureService : Service() {
                 val newSurface = newEncoder.prepare()
 
                 // 2. Point existing virtual display to new surface & resize
-                virtualDisplay?.resize(alignedW, alignedH, newDpi)
                 virtualDisplay?.surface = newSurface
+                virtualDisplay?.resize(alignedW, alignedH, newDpi)
                 surfaceSwapped = true
 
                 // 3. Stop old encoder cleanly before emitting new config so stale frames never trail it
@@ -551,13 +610,14 @@ class ScreenCaptureService : Service() {
                 // 6. Start streaming frames from the new encoder & request initial keyframe
                 newEncoder.startStreaming(out)
                 newEncoder.requestKeyframe()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("SuryacastCapture", "reconfigureDisplay failed: ${e.message}", e)
                 if (newEncoder != null && videoEncoder !== newEncoder) {
                     if (surfaceSwapped) {
                         try {
                             oldEncoder?.getInputSurface()?.let { oldSurface ->
-                                virtualDisplay?.resize(currentWidth, currentHeight, currentDpi)
                                 virtualDisplay?.surface = oldSurface
+                                virtualDisplay?.resize(currentWidth, currentHeight, currentDpi)
                             }
                         } catch (_: Exception) {}
                     }
@@ -573,10 +633,14 @@ class ScreenCaptureService : Service() {
         connectedHost = null
 
         try {
+            pendingRotationRunnable?.let { mainHandler.removeCallbacks(it) }
+            orientationWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
             if (displayListener != null && displayManager != null) {
                 displayManager?.unregisterDisplayListener(displayListener)
             }
         } catch (_: Exception) {}
+        pendingRotationRunnable = null
+        orientationWatchdogRunnable = null
         displayListener = null
         displayManager = null
 
