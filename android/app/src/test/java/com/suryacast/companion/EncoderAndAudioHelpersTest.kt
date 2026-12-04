@@ -88,4 +88,15 @@ class EncoderAndAudioHelpersTest {
             assertEquals(0x56.toByte(), dst[i + 1])
         }
     }
+
+    @Test
+    fun testScrcpyPlaybackUsagesMatchExpected13UsagesIncludingVoiceComm() {
+        val usages = AudioCaptureEngine.SCRCPY_PLAYBACK_USAGES
+        assertEquals(13, usages.size)
+        assertArrayEquals(
+            intArrayOf(4, 11, 12, 13, 16, 14, 1, 5, 10, 6, 0, 2, 3),
+            usages
+        )
+        assertArrayEquals(intArrayOf(2, 3), AudioCaptureEngine.VOICE_COMM_PLAYBACK_USAGES)
+    }
 }

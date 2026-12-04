@@ -1,8 +1,12 @@
 package com.suryacast.companion
 
+import android.annotation.SuppressLint
+import android.app.Application
+import android.app.Instrumentation
 import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Looper
 import android.os.Process
@@ -14,15 +18,50 @@ import java.util.concurrent.CountDownLatch
 
 /**
  * Shell-privileged (`app_process`, uid=2000) audio capture daemon executed via ADB.
- * Uses MediaRecorder.AudioSource.REMOTE_SUBMIX so Android redirects playback audio away
- * from the phone speaker directly to the PC over the USB tunnel (like `scrcpy --audio-source=output`).
+ * Initializes an ActivityThread + ShellFakeContext modeled after scrcpy 5.0.1
+ * (`Workarounds` + `FakeContext`) so `REMOTE_SUBMIX` and `AudioPolicy` (`AUDIO_SERVICE`)
+ * capture playback and VoIP friend voice cleanly without echoing the local phone mic.
  */
 object AdbAudioServer {
 
-    private fun bootstrapShellBaseContext(): Context? {
-        return try {
-            val atClass = Class.forName("android.app.ActivityThread")
-            val activityThread = try {
+    private var activityThreadClass: Class<*>? = null
+    private var activityThreadInstance: Any? = null
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun ensureActivityThread(): Pair<Class<*>?, Any?> {
+        if (activityThreadInstance != null) return activityThreadClass to activityThreadInstance
+
+        val atClass = try {
+            Class.forName("android.app.ActivityThread")
+        } catch (t: Throwable) {
+            System.err.println("Warning: ActivityThread class lookup failed: ${t.message}")
+            return null to null
+        }
+        activityThreadClass = atClass
+
+        // scrcpy Workarounds pattern: instantiate ActivityThread directly, populate sCurrentActivityThread
+        // and mark mSystemThread = true; fall back to systemMain() if restricted.
+        var instance: Any? = try {
+            val ctor = atClass.getDeclaredConstructor()
+            ctor.isAccessible = true
+            val at = ctor.newInstance()
+            try {
+                val currentField = atClass.getDeclaredField("sCurrentActivityThread")
+                currentField.isAccessible = true
+                currentField.set(null, at)
+            } catch (_: Throwable) {}
+            try {
+                val sysThreadField = atClass.getDeclaredField("mSystemThread")
+                sysThreadField.isAccessible = true
+                sysThreadField.setBoolean(at, true)
+            } catch (_: Throwable) {}
+            at
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (instance == null) {
+            instance = try {
                 atClass.getDeclaredMethod("systemMain").invoke(null)
             } catch (_: Throwable) {
                 try {
@@ -31,44 +70,69 @@ object AdbAudioServer {
                     null
                 }
             }
+        }
 
-            // Populate mBoundApplication.appInfo so internal AOSP calls (AudioPolicy.createAudioRecordSink)
-            // resolve ActivityThread.currentOpPackageName() == "com.android.shell" instead of "android".
-            if (activityThread != null) {
-                try {
-                    val appBindDataClass = Class.forName("android.app.ActivityThread\$AppBindData")
-                    val bindDataCtor = appBindDataClass.getDeclaredConstructor()
-                    bindDataCtor.isAccessible = true
-                    val bindData = bindDataCtor.newInstance()
+        activityThreadInstance = instance
+        return atClass to instance
+    }
 
-                    val appInfo = android.content.pm.ApplicationInfo().apply {
-                        packageName = "com.android.shell"
-                        processName = "com.android.shell"
-                        uid = Process.myUid()
-                    }
-                    val appInfoField = appBindDataClass.getDeclaredField("appInfo")
-                    appInfoField.isAccessible = true
-                    appInfoField.set(bindData, appInfo)
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun applyShellWorkarounds(shellContext: Context) {
+        val (atClass, at) = ensureActivityThread()
+        if (atClass == null || at == null) return
 
-                    val boundAppField = atClass.getDeclaredField("mBoundApplication")
-                    boundAppField.isAccessible = true
-                    boundAppField.set(activityThread, bindData)
-                } catch (t: Throwable) {
-                    System.err.println("Warning: fillAppInfo failed: ${t.javaClass.simpleName}: ${t.message}")
-                }
-            }
-
-            val systemContext = activityThread?.let {
-                atClass.getDeclaredMethod("getSystemContext").invoke(it) as? Context
-            } ?: return null
-
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
-                systemContext.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
-            } catch (_: Throwable) {
-                systemContext
+                val configControllerClass = Class.forName("android.app.ConfigurationController")
+                val internalClass = Class.forName("android.app.ActivityThreadInternal")
+                val ctor = configControllerClass.getDeclaredConstructor(internalClass)
+                ctor.isAccessible = true
+                val controller = ctor.newInstance(at)
+                val field = atClass.getDeclaredField("mConfigurationController")
+                field.isAccessible = true
+                field.set(at, controller)
+            } catch (_: Throwable) {}
+        }
+
+        if (!Build.BRAND.equals("ONYX", ignoreCase = true)) {
+            try {
+                val appBindDataClass = Class.forName("android.app.ActivityThread\$AppBindData")
+                val bindDataCtor = appBindDataClass.getDeclaredConstructor()
+                bindDataCtor.isAccessible = true
+                val bindData = bindDataCtor.newInstance()
+
+                val appInfo = ApplicationInfo().apply {
+                    packageName = "com.android.shell"
+                    processName = "com.android.shell"
+                    uid = Process.myUid()
+                }
+                val appInfoField = appBindDataClass.getDeclaredField("appInfo")
+                appInfoField.isAccessible = true
+                appInfoField.set(bindData, appInfo)
+
+                val boundAppField = atClass.getDeclaredField("mBoundApplication")
+                boundAppField.isAccessible = true
+                boundAppField.set(at, bindData)
+            } catch (t: Throwable) {
+                System.err.println("Warning: fillAppInfo failed: ${t.javaClass.simpleName}: ${t.message}")
             }
+        }
+
+        try {
+            val app = Instrumentation.newApplication(Application::class.java, shellContext)
+            val initAppField = atClass.getDeclaredField("mInitialApplication")
+            initAppField.isAccessible = true
+            initAppField.set(at, app)
+        } catch (_: Throwable) {}
+    }
+
+    private fun getSystemContextBase(): Context? {
+        val (atClass, at) = ensureActivityThread()
+        if (atClass == null || at == null) return null
+        return try {
+            atClass.getDeclaredMethod("getSystemContext").invoke(at) as? Context
         } catch (t: Throwable) {
-            System.err.println("Warning: ActivityThread bootstrap failed: ${t.javaClass.simpleName}: ${t.message}")
+            System.err.println("Warning: getSystemContext failed: ${t.javaClass.simpleName}: ${t.message}")
             null
         }
     }
@@ -76,14 +140,10 @@ object AdbAudioServer {
     private class ShellFakeContext(base: Context?) : ContextWrapper(base) {
         private val shellAttributionSource: Any? =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val baseSource = try { base?.attributionSource } catch (_: Throwable) { null }
-                if (baseSource != null && baseSource.packageName == "com.android.shell") {
-                    baseSource
-                } else {
-                    AttributionSource.Builder(Process.myUid())
-                        .setPackageName("com.android.shell")
-                        .build()
-                }
+                val uid = Process.myUid().takeIf { it > 0 } ?: 2000
+                AttributionSource.Builder(uid)
+                    .setPackageName("com.android.shell")
+                    .build()
             } else {
                 null
             }
@@ -94,11 +154,25 @@ object AdbAudioServer {
 
         override fun getApplicationContext(): Context = this
 
+        override fun createPackageContext(packageName: String?, flags: Int): Context = this
+
         override fun getDeviceId(): Int = 0
 
         @RequiresApi(Build.VERSION_CODES.S)
         override fun getAttributionSource(): AttributionSource {
             return shellAttributionSource as AttributionSource
+        }
+
+        override fun getSystemService(name: String): Any? {
+            val service = super.getSystemService(name) ?: return null
+            if (name == "clipboard" || name == "semclipboard" || name == "activity") {
+                try {
+                    val mContextField = service.javaClass.getDeclaredField("mContext")
+                    mContextField.isAccessible = true
+                    mContextField.set(service, this)
+                } catch (_: Throwable) {}
+            }
+            return service
         }
     }
 
@@ -145,7 +219,8 @@ object AdbAudioServer {
             socket = s
 
             val out: OutputStream = s.getOutputStream()
-            val shellContext = ShellFakeContext(bootstrapShellBaseContext())
+            val shellContext = ShellFakeContext(getSystemContextBase())
+            applyShellWorkarounds(shellContext)
             val captureEngine = AudioCaptureEngine(
                 onStreamError = { _ ->
                     doneLatch.countDown()

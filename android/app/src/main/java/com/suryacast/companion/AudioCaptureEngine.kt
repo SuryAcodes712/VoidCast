@@ -32,6 +32,32 @@ class AudioCaptureEngine(
         const val AAC_PROFILE_LC = MediaCodecInfo.CodecProfileLevel.AACObjectLC
 
         /**
+         * Exact 13 AudioAttributes usage constants from scrcpy 5.0.1 AudioPlaybackCapture,
+         * covering alarm, accessibility, navigation, sonification, assistant (16), game,
+         * media, notifications, ringtone, unknown, voice communication, and signalling.
+         */
+        val SCRCPY_PLAYBACK_USAGES = intArrayOf(
+            AudioAttributes.USAGE_ALARM,                          // 4
+            AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY,       // 11
+            AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, // 12
+            AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,        // 13
+            16,                                                   // USAGE_ASSISTANT
+            AudioAttributes.USAGE_GAME,                           // 14
+            AudioAttributes.USAGE_MEDIA,                          // 1
+            AudioAttributes.USAGE_NOTIFICATION,                   // 5
+            AudioAttributes.USAGE_NOTIFICATION_EVENT,             // 10
+            AudioAttributes.USAGE_NOTIFICATION_RINGTONE,          // 6
+            AudioAttributes.USAGE_UNKNOWN,                        // 0
+            AudioAttributes.USAGE_VOICE_COMMUNICATION,            // 2
+            AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING  // 3
+        )
+
+        val VOICE_COMM_PLAYBACK_USAGES = intArrayOf(
+            AudioAttributes.USAGE_VOICE_COMMUNICATION,
+            AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+        )
+
+        /**
          * Prepends a 7-byte MPEG-4 ADTS header (protection_absent=1, AAC-LC, 48kHz, stereo)
          * so FFmpeg's AAC decoder can decode every packet statelessly without out-of-band extradata.
          */
@@ -146,23 +172,33 @@ class AudioCaptureEngine(
         startWithAudioRecord(record, outputStream)
     }
 
-    /**
-     * Captures device playback audio via Android's hidden AudioPolicy loopback API (`ROUTE_FLAG_LOOP_BACK`),
-     * matching `scrcpy --audio-source=playback`: redirects media/game audio to the returned sink
-     * and keeps the phone speaker silent. Requires shell (`uid=2000`) with MODIFY_AUDIO_ROUTING.
-     */
-    fun startAudioPolicyPlaybackCapture(shellContext: Context, outputStream: OutputStream): Boolean {
-        if (isRecording.get()) return false
+    private data class AudioPolicyCaptureHandle(
+        val record: AudioRecord,
+        val cleanup: () -> Unit
+    )
 
-        var registeredAudioManager: Any? = null
+    /**
+     * Builds and registers an AudioPolicy loopback mix matching scrcpy 5.0.1 `AudioPlaybackCapture`:
+     * sets `MIX_ROLE_PLAYERS`, adds each usage via `addMixRule` (with `addRule` fallback),
+     * enables `voiceCommunicationCaptureAllowed(true)`, configures 48kHz stereo PCM16 format,
+     * registers via `AudioManager.registerAudioPolicyStatic` (with `registerAudioPolicy` fallback),
+     * and returns the created `AudioRecord` sink plus an unregistration handle.
+     */
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun openAudioPolicyLoopbackCapture(
+        shellContext: Context,
+        usages: IntArray,
+        voiceCommAllowed: Boolean
+    ): AudioPolicyCaptureHandle? {
+        var audioManagerObj: Any? = null
         var registeredPolicy: Any? = null
         var policyClass: Class<*>? = null
 
         fun cleanupPolicy() {
-            val am = registeredAudioManager ?: return
+            val am = audioManagerObj ?: return
             val pol = registeredPolicy ?: return
             val pCls = policyClass ?: return
-            registeredAudioManager = null
+            audioManagerObj = null
             registeredPolicy = null
             try {
                 am.javaClass.getMethod("unregisterAudioPolicy", pCls).invoke(am, pol)
@@ -173,7 +209,7 @@ class AudioCaptureEngine(
             }
         }
 
-        try {
+        return try {
             val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
             val mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
             val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
@@ -186,21 +222,46 @@ class AudioCaptureEngine(
             val routeFlagLoopBack = mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
 
             val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
-            val addRuleMethod = mixingRuleBuilderClass.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
-            for (usage in intArrayOf(
-                AudioAttributes.USAGE_MEDIA,
-                AudioAttributes.USAGE_GAME,
-                AudioAttributes.USAGE_UNKNOWN
-            )) {
-                val attr = AudioAttributes.Builder().setUsage(usage).build()
-                addRuleMethod.invoke(ruleBuilder, attr, ruleMatchUsage)
+            try {
+                val mixRolePlayers = mixingRuleClass.getField("MIX_ROLE_PLAYERS").getInt(null)
+                mixingRuleBuilderClass.getMethod("setTargetMixRole", Int::class.javaPrimitiveType)
+                    .invoke(ruleBuilder, mixRolePlayers)
+            } catch (_: Throwable) {}
+
+            val addMixRuleMethod = try {
+                mixingRuleBuilderClass.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+            } catch (_: Throwable) {
+                null
             }
+            val addRuleMethod = if (addMixRuleMethod == null) {
+                mixingRuleBuilderClass.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
+            } else {
+                null
+            }
+
+            for (usage in usages) {
+                val attr = AudioAttributes.Builder().setUsage(usage).build()
+                if (addMixRuleMethod != null) {
+                    addMixRuleMethod.invoke(ruleBuilder, ruleMatchUsage, attr)
+                } else {
+                    addRuleMethod!!.invoke(ruleBuilder, attr, ruleMatchUsage)
+                }
+            }
+
+            if (voiceCommAllowed) {
+                try {
+                    mixingRuleBuilderClass
+                        .getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType)
+                        .invoke(ruleBuilder, true)
+                } catch (_: Throwable) {}
+            }
+
             val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
 
             val outFormat = AudioFormat.Builder()
                 .setEncoding(AUDIO_FORMAT)
                 .setSampleRate(SAMPLE_RATE)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setChannelMask(CHANNEL_CONFIG) // 12 == stereo mask used by scrcpy AudioConfig
                 .build()
 
             val mixBuilder = mixBuilderClass.getConstructor(mixingRuleClass).newInstance(mixingRule)
@@ -212,35 +273,244 @@ class AudioCaptureEngine(
             policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, audioMix)
             val audioPolicy = policyBuilderClass.getMethod("build").invoke(policyBuilder)!!
 
-            val audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE)
+            val am = shellContext.getSystemService(Context.AUDIO_SERVICE)
                 ?: throw IllegalStateException("Context.getSystemService(AUDIO_SERVICE) returned null")
+            audioManagerObj = am
 
-            val regResult = audioManager.javaClass
-                .getMethod("registerAudioPolicy", pCls)
-                .invoke(audioManager, audioPolicy) as Int
-            if (regResult != 0) {
-                throw IllegalStateException("registerAudioPolicy returned error code $regResult")
+            val regResult = try {
+                val staticRegMethod = AudioManager::class.java.getDeclaredMethod("registerAudioPolicyStatic", pCls)
+                staticRegMethod.isAccessible = true
+                staticRegMethod.invoke(null, audioPolicy) as Int
+            } catch (_: NoSuchMethodException) {
+                am.javaClass.getMethod("registerAudioPolicy", pCls).invoke(am, audioPolicy) as Int
             }
-
-            registeredAudioManager = audioManager
+            if (regResult != 0) {
+                throw IllegalStateException("registerAudioPolicyStatic/registerAudioPolicy returned $regResult")
+            }
             registeredPolicy = audioPolicy
 
             val record = pCls.getMethod("createAudioRecordSink", mixClass)
                 .invoke(audioPolicy, audioMix) as? AudioRecord
                 ?: throw IllegalStateException("createAudioRecordSink returned null")
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                try { record.release() } catch (_: Exception) {}
+                cleanupPolicy()
+                return null
+            }
 
-            val started = startWithAudioRecord(record, outputStream) {
-                cleanupPolicy()
-            }
-            if (!started) {
-                cleanupPolicy()
-            }
-            return started
+            AudioPolicyCaptureHandle(record, ::cleanupPolicy)
         } catch (t: Throwable) {
-            System.err.println("AudioPolicy playback capture failed: ${t.javaClass.simpleName}: ${t.message}")
-            t.printStackTrace(System.err)
+            System.err.println("AudioPolicy loopback setup failed: ${t.javaClass.simpleName}: ${t.message}")
             cleanupPolicy()
-            return false
+            null
+        }
+    }
+
+    /**
+     * Captures device playback audio via Android's hidden AudioPolicy loopback API (`ROUTE_FLAG_LOOP_BACK`),
+     * matching `scrcpy --audio-source=playback`: redirects media/game/VoIP playback to the returned sink
+     * and keeps the phone speaker silent. Requires shell (`uid=2000`) with MODIFY_AUDIO_ROUTING.
+     */
+    fun startAudioPolicyPlaybackCapture(shellContext: Context, outputStream: OutputStream): Boolean {
+        if (isRecording.get()) return false
+        val handle = openAudioPolicyLoopbackCapture(
+            shellContext = shellContext,
+            usages = SCRCPY_PLAYBACK_USAGES,
+            voiceCommAllowed = true
+        ) ?: return false
+
+        val started = startWithAudioRecord(
+            record = handle.record,
+            outputStream = outputStream,
+            extraCleanup = handle.cleanup
+        )
+        if (!started) {
+            handle.cleanup()
+        }
+        return started
+    }
+
+    @SuppressLint("MissingPermission", "PrivateApi", "DiscouragedPrivateApi")
+    private fun createAudioRecordWorkaround(
+        audioSource: Int,
+        sampleRate: Int,
+        channelConfig: Int,
+        channelCount: Int,
+        channelMask: Int,
+        encoding: Int,
+        shellContext: Context?
+    ): AudioRecord? {
+        return try {
+            val arClass = AudioRecord::class.java
+            val ctor = arClass.getDeclaredConstructor(Long::class.javaPrimitiveType)
+            ctor.isAccessible = true
+            val record = ctor.newInstance(0L)
+
+            val recordingStateField = arClass.getDeclaredField("mRecordingState")
+            recordingStateField.isAccessible = true
+            recordingStateField.set(record, AudioRecord.RECORDSTATE_STOPPED)
+
+            val looper = android.os.Looper.myLooper() ?: android.os.Looper.getMainLooper()
+            val looperField = arClass.getDeclaredField("mInitializationLooper")
+            looperField.isAccessible = true
+            looperField.set(record, looper)
+
+            val attrBuilder = AudioAttributes.Builder()
+            val presetMethod = AudioAttributes.Builder::class.java.getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
+            presetMethod.invoke(attrBuilder, audioSource)
+            val attrs = attrBuilder.build()
+            val attrField = arClass.getDeclaredField("mAudioAttributes")
+            attrField.isAccessible = true
+            attrField.set(record, attrs)
+
+            val paramCheck = arClass.getDeclaredMethod(
+                "audioParamCheck",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            paramCheck.isAccessible = true
+            paramCheck.invoke(record, audioSource, sampleRate, encoding)
+
+            val chanCountField = arClass.getDeclaredField("mChannelCount")
+            chanCountField.isAccessible = true
+            chanCountField.set(record, channelCount)
+
+            val chanMaskField = arClass.getDeclaredField("mChannelMask")
+            chanMaskField.isAccessible = true
+            chanMaskField.set(record, channelMask)
+
+            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
+            val buffSize = if (minBuf > 0) minBuf * 8 else 32768
+            val buffCheck = arClass.getDeclaredMethod("audioBuffSizeCheck", Int::class.javaPrimitiveType)
+            buffCheck.isAccessible = true
+            buffCheck.invoke(record, buffSize)
+
+            val sampleRateOut = intArrayOf(sampleRate)
+            val sessionOut = intArrayOf(0)
+            val intArrClass = IntArray::class.java
+            var scopedParcelState: AutoCloseable? = null
+            val status: Int = try {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                    val nativeSetup = arClass.getDeclaredMethod(
+                        "native_setup",
+                        Any::class.java,
+                        Any::class.java,
+                        intArrClass,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        intArrClass,
+                        String::class.java,
+                        Long::class.javaPrimitiveType
+                    )
+                    nativeSetup.isAccessible = true
+                    nativeSetup.invoke(
+                        record,
+                        java.lang.ref.WeakReference(record),
+                        attrs,
+                        sampleRateOut,
+                        channelMask,
+                        0,
+                        record.audioFormat,
+                        buffSize,
+                        sessionOut,
+                        shellContext?.opPackageName ?: "com.android.shell",
+                        0L
+                    ) as Int
+                } else {
+                    val attrSource = shellContext?.attributionSource
+                        ?: android.content.AttributionSource.Builder(android.os.Process.myUid())
+                            .setPackageName("com.android.shell")
+                            .build()
+                    val scopedMethod = android.content.AttributionSource::class.java.getDeclaredMethod("asScopedParcelState")
+                    scopedMethod.isAccessible = true
+                    val scoped = scopedMethod.invoke(attrSource) as AutoCloseable
+                    scopedParcelState = scoped
+                    val getParcelMethod = scoped.javaClass.getDeclaredMethod("getParcel")
+                    val parcel = getParcelMethod.invoke(scoped) as android.os.Parcel
+
+                    if (Build.VERSION.SDK_INT < 34) {
+                        val nativeSetup = arClass.getDeclaredMethod(
+                            "native_setup",
+                            Any::class.java,
+                            Any::class.java,
+                            intArrClass,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            intArrClass,
+                            android.os.Parcel::class.java,
+                            Long::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType
+                        )
+                        nativeSetup.isAccessible = true
+                        nativeSetup.invoke(
+                            record,
+                            java.lang.ref.WeakReference(record),
+                            attrs,
+                            sampleRateOut,
+                            channelMask,
+                            0,
+                            record.audioFormat,
+                            buffSize,
+                            sessionOut,
+                            parcel,
+                            0L,
+                            0
+                        ) as Int
+                    } else {
+                        val nativeSetup = arClass.getDeclaredMethod(
+                            "native_setup",
+                            Any::class.java,
+                            Any::class.java,
+                            intArrClass,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            intArrClass,
+                            android.os.Parcel::class.java,
+                            Long::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType
+                        )
+                        nativeSetup.isAccessible = true
+                        nativeSetup.invoke(
+                            record,
+                            java.lang.ref.WeakReference(record),
+                            attrs,
+                            sampleRateOut,
+                            channelMask,
+                            0,
+                            record.audioFormat,
+                            buffSize,
+                            sessionOut,
+                            parcel,
+                            0L,
+                            0,
+                            0
+                        ) as Int
+                    }
+                }
+            } finally {
+                try { scopedParcelState?.close() } catch (_: Throwable) {}
+            }
+
+            if (status != 0) {
+                System.err.println("Workarounds.createAudioRecord native_setup error=$status")
+                return null
+            }
+
+            arClass.getDeclaredField("mSampleRate").apply { isAccessible = true; set(record, sampleRateOut[0]) }
+            arClass.getDeclaredField("mSessionId").apply { isAccessible = true; set(record, sessionOut[0]) }
+            arClass.getDeclaredField("mState").apply { isAccessible = true; set(record, AudioRecord.STATE_INITIALIZED) }
+            record
+        } catch (t: Throwable) {
+            System.err.println("Workarounds.createAudioRecord failed: ${t.javaClass.simpleName}: ${t.message}")
+            null
         }
     }
 
@@ -253,7 +523,7 @@ class AudioCaptureEngine(
             System.err.println("REMOTE_SUBMIX getMinBufferSize returned $minBufferSize")
             return false
         }
-        val bufferSize = maxOf(minBufferSize * 2, 8192)
+        val bufferSize = maxOf(minBufferSize * 8, 8192)
 
         val audioFormat = AudioFormat.Builder()
             .setEncoding(AUDIO_FORMAT)
@@ -270,6 +540,17 @@ class AudioCaptureEngine(
                 builder.setContext(shellContext)
             }
             builder.build()
+        } catch (npe: NullPointerException) {
+            // scrcpy Android 11/12 quirk workaround when AudioRecord.Builder hits null ActivityThread fields
+            createAudioRecordWorkaround(
+                audioSource = MediaRecorder.AudioSource.REMOTE_SUBMIX,
+                sampleRate = SAMPLE_RATE,
+                channelConfig = CHANNEL_CONFIG,
+                channelCount = CHANNEL_COUNT,
+                channelMask = CHANNEL_CONFIG,
+                encoding = AUDIO_FORMAT,
+                shellContext = shellContext
+            ) ?: return false
         } catch (t: Throwable) {
             System.err.println("REMOTE_SUBMIX AudioRecord.Builder failed: ${t.javaClass.simpleName}: ${t.message}")
             t.printStackTrace(System.err)
@@ -524,24 +805,21 @@ class AudioCaptureEngine(
         if (!wantCall) return
 
         if (normalizedMode == AudioManager.MODE_IN_CALL) {
-            // Cellular call: VOICE_CALL captures uplink + downlink where permitted; fall back to VOICE_DOWNLINK + MIC.
-            val voiceCall = startAuxAudioSource(MediaRecorder.AudioSource.VOICE_CALL, shellContext)
-            if (voiceCall != null) {
-                activeCallSources.add(voiceCall)
-            } else {
-                startAuxAudioSource(MediaRecorder.AudioSource.VOICE_DOWNLINK, shellContext)?.let { activeCallSources.add(it) }
-                startAuxMicSource(shellContext)?.let { activeCallSources.add(it) }
+            // Capture only remote party downlink audio; never loop local mic back into PC earphones.
+            startAuxAudioSource(MediaRecorder.AudioSource.VOICE_DOWNLINK, shellContext)?.let {
+                activeCallSources.add(it)
             }
         } else {
             // VoIP / in-game voice chat (MODE_IN_COMMUNICATION):
-            // 1) Local user's mic (VOICE_RECOGNITION avoids disturbing active AEC, with MIC fallback)
-            startAuxMicSource(shellContext)?.let { activeCallSources.add(it) }
-            // 2) Remote caller voice: try Voice Comm AudioPolicy (16kHz mono where supported by HAL) or VOICE_DOWNLINK
+            // Capture remote friend's playback audio via scrcpy-style AudioPolicy (or VOICE_DOWNLINK fallback)
+            // without looping the user's own local microphone back into their PC earphones.
             val commPolicy = startAuxVoiceCommPolicySource(shellContext)
             if (commPolicy != null) {
                 activeCallSources.add(commPolicy)
             } else {
-                startAuxAudioSource(MediaRecorder.AudioSource.VOICE_DOWNLINK, shellContext)?.let { activeCallSources.add(it) }
+                startAuxAudioSource(MediaRecorder.AudioSource.VOICE_DOWNLINK, shellContext)?.let {
+                    activeCallSources.add(it)
+                }
             }
         }
     }
@@ -552,11 +830,6 @@ class AudioCaptureEngine(
         }
         activeCallSources.clear()
         activeCallMode = AudioManager.MODE_NORMAL
-    }
-
-    private fun startAuxMicSource(shellContext: Context): AuxPcmSource? {
-        return startAuxAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION, shellContext)
-            ?: startAuxAudioSource(MediaRecorder.AudioSource.MIC, shellContext)
     }
 
     @SuppressLint("MissingPermission")
@@ -594,74 +867,18 @@ class AudioCaptureEngine(
     }
 
     private fun startAuxVoiceCommPolicySource(shellContext: Context): AuxPcmSource? {
-        var amObj: Any? = null
-        var polObj: Any? = null
-        var polClass: Class<*>? = null
+        val handle = openAudioPolicyLoopbackCapture(
+            shellContext = shellContext,
+            usages = VOICE_COMM_PLAYBACK_USAGES,
+            voiceCommAllowed = true
+        ) ?: return null
 
-        fun cleanup() {
-            val am = amObj ?: return
-            val pol = polObj ?: return
-            val cls = polClass ?: return
-            amObj = null
-            polObj = null
-            try { am.javaClass.getMethod("unregisterAudioPolicy", cls).invoke(am, pol) } catch (_: Throwable) {}
+        val aux = AuxPcmSource(handle.record, is16kMono = false, onCleanup = handle.cleanup)
+        if (!aux.start()) {
+            aux.stop()
+            return null
         }
-
-        return try {
-            val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
-            val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-            val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
-            val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
-            val pCls = Class.forName("android.media.audiopolicy.AudioPolicy")
-            val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
-            polClass = pCls
-
-            val ruleMatchUsage = mixingRuleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
-            val routeFlagLoopBack = mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
-            val rb = ruleBuilderClass.getConstructor().newInstance()
-            try { ruleBuilderClass.getMethod("allowPrivilegedPlaybackCapture", Boolean::class.javaPrimitiveType).invoke(rb, true) } catch (_: Throwable) {}
-            try { ruleBuilderClass.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType).invoke(rb, true) } catch (_: Throwable) {}
-            val attr = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build()
-            ruleBuilderClass.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
-                .invoke(rb, attr, ruleMatchUsage)
-            val rule = ruleBuilderClass.getMethod("build").invoke(rb)
-
-            val outFmt = AudioFormat.Builder()
-                .setEncoding(AUDIO_FORMAT)
-                .setSampleRate(16000)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                .build()
-            val mb = mixBuilderClass.getConstructor(mixingRuleClass).newInstance(rule)
-            mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mb, outFmt)
-            mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, routeFlagLoopBack)
-            val mix = mixBuilderClass.getMethod("build").invoke(mb)
-
-            val pb = policyBuilderClass.getConstructor(Context::class.java).newInstance(shellContext)
-            policyBuilderClass.getMethod("addMix", mixClass).invoke(pb, mix)
-            val policy = policyBuilderClass.getMethod("build").invoke(pb)!!
-
-            val am = shellContext.getSystemService(Context.AUDIO_SERVICE) ?: return null
-            val reg = am.javaClass.getMethod("registerAudioPolicy", pCls).invoke(am, policy) as Int
-            if (reg != 0) return null
-            amObj = am
-            polObj = policy
-
-            val rec = pCls.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix) as? AudioRecord
-            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                try { rec?.release() } catch (_: Exception) {}
-                cleanup()
-                return null
-            }
-            val aux = AuxPcmSource(rec, is16kMono = true, onCleanup = ::cleanup)
-            if (!aux.start()) {
-                aux.stop()
-                return null
-            }
-            aux
-        } catch (_: Throwable) {
-            cleanup()
-            null
-        }
+        return aux
     }
 
     private class AuxPcmSource(
