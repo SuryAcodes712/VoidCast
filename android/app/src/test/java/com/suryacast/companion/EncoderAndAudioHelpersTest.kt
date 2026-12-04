@@ -44,4 +44,48 @@ class EncoderAndAudioHelpersTest {
         assertEquals(257, decodedLen)
         assertEquals(0xFC.toByte(), packet[6])
     }
+
+    @Test
+    fun testMixPcm16InPlaceAddsAndSaturatesCleanly() {
+        // Little-endian PCM16 samples: [1000, 30000, -30000] + [2000, 10000, -10000] = [3000, 32767, -32768]
+        val target = byteArrayOf(
+            0xE8.toByte(), 0x03, // 1000
+            0x30, 0x75,          // 30000
+            0xD0.toByte(), 0x8A.toByte() // -30000
+        )
+        val aux = byteArrayOf(
+            0xD0.toByte(), 0x07, // 2000
+            0x10, 0x27,          // 10000
+            0xF0.toByte(), 0xD8.toByte() // -10000
+        )
+
+        AudioCaptureEngine.mixPcm16InPlace(target, aux, target.size)
+
+        val s0 = ((target[0].toInt() and 0xFF) or (target[1].toInt() shl 8)).toShort().toInt()
+        val s1 = ((target[2].toInt() and 0xFF) or (target[3].toInt() shl 8)).toShort().toInt()
+        val s2 = ((target[4].toInt() and 0xFF) or (target[5].toInt() shl 8)).toShort().toInt()
+        assertEquals(3000, s0)
+        assertEquals(32767, s1)
+        assertEquals(-32768, s2)
+    }
+
+    @Test
+    fun testUpsample16kMonoTo48kStereoProducesExact6xBytes() {
+        val src = byteArrayOf(0x34, 0x12, 0x78, 0x56) // 2 mono 16k samples
+        val dst = ByteArray(24)
+
+        val outBytes = AudioCaptureEngine.upsample16kMonoTo48kStereo(src, src.size, dst)
+
+        assertEquals(24, outBytes)
+        // First 3 stereo frames (12 bytes) duplicate sample 0 (0x34, 0x12) into L & R
+        for (i in 0 until 12 step 2) {
+            assertEquals(0x34.toByte(), dst[i])
+            assertEquals(0x12.toByte(), dst[i + 1])
+        }
+        // Next 3 stereo frames (12 bytes) duplicate sample 1 (0x78, 0x56) into L & R
+        for (i in 12 until 24 step 2) {
+            assertEquals(0x78.toByte(), dst[i])
+            assertEquals(0x56.toByte(), dst[i + 1])
+        }
+    }
 }

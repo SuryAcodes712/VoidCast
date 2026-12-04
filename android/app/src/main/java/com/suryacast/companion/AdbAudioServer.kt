@@ -77,13 +77,13 @@ object AdbAudioServer {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        val host = args.getOrNull(0)?.takeIf { it.isNotBlank() } ?: "127.0.0.1"
-        val port = args.getOrNull(1)?.toIntOrNull() ?: 7002
-
         if (Looper.getMainLooper() == null) {
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
         }
+
+        val host = args.getOrNull(0)?.takeIf { it.isNotBlank() } ?: "127.0.0.1"
+        val port = args.getOrNull(1)?.toIntOrNull() ?: 7002
 
         val doneLatch = CountDownLatch(1)
         var socket: Socket? = null

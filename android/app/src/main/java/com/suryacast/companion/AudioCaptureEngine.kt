@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
@@ -52,6 +53,42 @@ class AudioCaptureEngine(
             dest[offset + 5] = (((packetLen and 0x07) shl 5) or 0x1F).toByte()
             dest[offset + 6] = 0xFC.toByte()
         }
+
+        /**
+         * Saturating PCM16 little-endian addition: mixes `aux` into `target` in place without wrapping distortion.
+         */
+        fun mixPcm16InPlace(target: ByteArray, aux: ByteArray, byteCount: Int) {
+            val limit = minOf(byteCount, target.size, aux.size) and 1.inv()
+            var i = 0
+            while (i < limit) {
+                val s1 = (target[i].toInt() and 0xFF) or (target[i + 1].toInt() shl 8)
+                val s2 = (aux[i].toInt() and 0xFF) or (aux[i + 1].toInt() shl 8)
+                val mixed = (s1 + s2).coerceIn(-32768, 32767)
+                target[i] = (mixed and 0xFF).toByte()
+                target[i + 1] = ((mixed ushr 8) and 0xFF).toByte()
+                i += 2
+            }
+        }
+
+        /**
+         * Upsamples 16 kHz mono 16-bit PCM to 48 kHz stereo 16-bit PCM (3x frames * 2 channels = 6x bytes).
+         */
+        fun upsample16kMonoTo48kStereo(src: ByteArray, srcBytes: Int, dst: ByteArray): Int {
+            val sampleCount = (minOf(srcBytes, src.size) and 1.inv()) / 2
+            var outOffset = 0
+            for (s in 0 until sampleCount) {
+                if (outOffset + 12 > dst.size) break
+                val lo = src[s * 2]
+                val hi = src[s * 2 + 1]
+                for (rep in 0 until 3) {
+                    dst[outOffset++] = lo
+                    dst[outOffset++] = hi
+                    dst[outOffset++] = lo
+                    dst[outOffset++] = hi
+                }
+            }
+            return outOffset
+        }
     }
 
     private var audioRecord: AudioRecord? = null
@@ -59,6 +96,8 @@ class AudioCaptureEngine(
     private val isRecording = AtomicBoolean(false)
     private var workerThread: Thread? = null
     private var onStopCleanup: (() -> Unit)? = null
+    private val activeCallSources = mutableListOf<AuxPcmSource>()
+    private var activeCallMode: Int = AudioManager.MODE_NORMAL
 
     fun startCapture(mediaProjection: MediaProjection?, outputStream: OutputStream) {
         startAacCapture(mediaProjection, outputStream)
@@ -237,12 +276,13 @@ class AudioCaptureEngine(
             return false
         }
 
-        return startWithAudioRecord(record, outputStream)
+        return startWithAudioRecord(record, outputStream, callContext = shellContext)
     }
 
     private fun startWithAudioRecord(
         record: AudioRecord,
         outputStream: OutputStream,
+        callContext: Context? = null,
         extraCleanup: (() -> Unit)? = null
     ): Boolean {
         if (record.state != AudioRecord.STATE_INITIALIZED) {
@@ -288,6 +328,10 @@ class AudioCaptureEngine(
 
         isRecording.set(true)
 
+        val audioManager = callContext?.let {
+            try { it.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } catch (_: Throwable) { null }
+        }
+
         workerThread = Thread({
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -295,10 +339,17 @@ class AudioCaptureEngine(
             // 1024 samples * 2 channels * 2 bytes = 4096 bytes (~21.3ms per AAC frame)
             val pcmFrameBytes = 4096
             val pcmBuffer = ByteArray(pcmFrameBytes)
+            val auxScratch = ByteArray(pcmFrameBytes)
             val bufferInfo = MediaCodec.BufferInfo()
             val startNano = System.nanoTime()
+            var modePollCounter = 0
 
             while (isRecording.get()) {
+                if (audioManager != null && callContext != null && (modePollCounter++ % 12 == 0)) {
+                    val mode = try { audioManager.mode } catch (_: Throwable) { AudioManager.MODE_NORMAL }
+                    syncCallAuxSources(mode, callContext)
+                }
+
                 val bytesRead = try {
                     record.read(pcmBuffer, 0, pcmFrameBytes)
                 } catch (_: Throwable) {
@@ -306,6 +357,15 @@ class AudioCaptureEngine(
                 }
 
                 if (bytesRead > 0) {
+                    if (activeCallSources.isNotEmpty()) {
+                        for (src in activeCallSources) {
+                            val auxBytes = src.readAvailable(auxScratch, bytesRead)
+                            if (auxBytes > 0) {
+                                mixPcm16InPlace(pcmBuffer, auxScratch, auxBytes)
+                            }
+                        }
+                    }
+
                     var offset = 0
                     while (offset < bytesRead && isRecording.get()) {
                         val inIndex = try {
@@ -450,5 +510,256 @@ class AudioCaptureEngine(
         try {
             extraCleanup?.invoke()
         } catch (_: Throwable) {}
+
+        stopCallAuxSources()
+    }
+
+    private fun syncCallAuxSources(mode: Int, shellContext: Context) {
+        val wantCall = (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION)
+        val normalizedMode = if (wantCall) mode else AudioManager.MODE_NORMAL
+        if (normalizedMode == activeCallMode) return
+
+        stopCallAuxSources()
+        activeCallMode = normalizedMode
+        if (!wantCall) return
+
+        if (normalizedMode == AudioManager.MODE_IN_CALL) {
+            // Cellular call: VOICE_CALL captures uplink + downlink where permitted; fall back to VOICE_DOWNLINK + MIC.
+            val voiceCall = startAuxAudioSource(MediaRecorder.AudioSource.VOICE_CALL, shellContext)
+            if (voiceCall != null) {
+                activeCallSources.add(voiceCall)
+            } else {
+                startAuxAudioSource(MediaRecorder.AudioSource.VOICE_DOWNLINK, shellContext)?.let { activeCallSources.add(it) }
+                startAuxMicSource(shellContext)?.let { activeCallSources.add(it) }
+            }
+        } else {
+            // VoIP / in-game voice chat (MODE_IN_COMMUNICATION):
+            // 1) Local user's mic (VOICE_RECOGNITION avoids disturbing active AEC, with MIC fallback)
+            startAuxMicSource(shellContext)?.let { activeCallSources.add(it) }
+            // 2) Remote caller voice: try Voice Comm AudioPolicy (16kHz mono where supported by HAL) or VOICE_DOWNLINK
+            val commPolicy = startAuxVoiceCommPolicySource(shellContext)
+            if (commPolicy != null) {
+                activeCallSources.add(commPolicy)
+            } else {
+                startAuxAudioSource(MediaRecorder.AudioSource.VOICE_DOWNLINK, shellContext)?.let { activeCallSources.add(it) }
+            }
+        }
+    }
+
+    private fun stopCallAuxSources() {
+        for (src in activeCallSources) {
+            try { src.stop() } catch (_: Throwable) {}
+        }
+        activeCallSources.clear()
+        activeCallMode = AudioManager.MODE_NORMAL
+    }
+
+    private fun startAuxMicSource(shellContext: Context): AuxPcmSource? {
+        return startAuxAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION, shellContext)
+            ?: startAuxAudioSource(MediaRecorder.AudioSource.MIC, shellContext)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAuxAudioSource(audioSource: Int, shellContext: Context): AuxPcmSource? {
+        return try {
+            val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
+            if (minBuf <= 0) return null
+            val bufferSize = maxOf(minBuf * 2, 8192)
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AUDIO_FORMAT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(CHANNEL_CONFIG)
+                .build()
+            val builder = AudioRecord.Builder()
+                .setAudioSource(audioSource)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setContext(shellContext)
+            }
+            val rec = builder.build()
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                try { rec.release() } catch (_: Exception) {}
+                return null
+            }
+            val aux = AuxPcmSource(rec, is16kMono = false, onCleanup = null)
+            if (!aux.start()) {
+                aux.stop()
+                return null
+            }
+            aux
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun startAuxVoiceCommPolicySource(shellContext: Context): AuxPcmSource? {
+        var amObj: Any? = null
+        var polObj: Any? = null
+        var polClass: Class<*>? = null
+
+        fun cleanup() {
+            val am = amObj ?: return
+            val pol = polObj ?: return
+            val cls = polClass ?: return
+            amObj = null
+            polObj = null
+            try { am.javaClass.getMethod("unregisterAudioPolicy", cls).invoke(am, pol) } catch (_: Throwable) {}
+        }
+
+        return try {
+            val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
+            val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
+            val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val pCls = Class.forName("android.media.audiopolicy.AudioPolicy")
+            val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            polClass = pCls
+
+            val ruleMatchUsage = mixingRuleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+            val routeFlagLoopBack = mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+            val rb = ruleBuilderClass.getConstructor().newInstance()
+            try { ruleBuilderClass.getMethod("allowPrivilegedPlaybackCapture", Boolean::class.javaPrimitiveType).invoke(rb, true) } catch (_: Throwable) {}
+            try { ruleBuilderClass.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType).invoke(rb, true) } catch (_: Throwable) {}
+            val attr = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build()
+            ruleBuilderClass.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
+                .invoke(rb, attr, ruleMatchUsage)
+            val rule = ruleBuilderClass.getMethod("build").invoke(rb)
+
+            val outFmt = AudioFormat.Builder()
+                .setEncoding(AUDIO_FORMAT)
+                .setSampleRate(16000)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            val mb = mixBuilderClass.getConstructor(mixingRuleClass).newInstance(rule)
+            mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mb, outFmt)
+            mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, routeFlagLoopBack)
+            val mix = mixBuilderClass.getMethod("build").invoke(mb)
+
+            val pb = policyBuilderClass.getConstructor(Context::class.java).newInstance(shellContext)
+            policyBuilderClass.getMethod("addMix", mixClass).invoke(pb, mix)
+            val policy = policyBuilderClass.getMethod("build").invoke(pb)!!
+
+            val am = shellContext.getSystemService(Context.AUDIO_SERVICE) ?: return null
+            val reg = am.javaClass.getMethod("registerAudioPolicy", pCls).invoke(am, policy) as Int
+            if (reg != 0) return null
+            amObj = am
+            polObj = policy
+
+            val rec = pCls.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix) as? AudioRecord
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                try { rec?.release() } catch (_: Exception) {}
+                cleanup()
+                return null
+            }
+            val aux = AuxPcmSource(rec, is16kMono = true, onCleanup = ::cleanup)
+            if (!aux.start()) {
+                aux.stop()
+                return null
+            }
+            aux
+        } catch (_: Throwable) {
+            cleanup()
+            null
+        }
+    }
+
+    private class AuxPcmSource(
+        private val record: AudioRecord,
+        private val is16kMono: Boolean,
+        private val onCleanup: (() -> Unit)?
+    ) {
+        private val running = AtomicBoolean(false)
+        private val ringLock = Any()
+        private val ring = ByteArray(8192) // ~42ms cap at 48kHz stereo
+        private var ringHead = 0
+        private var ringCount = 0
+        private var thread: Thread? = null
+
+        fun start(): Boolean {
+            try {
+                record.startRecording()
+            } catch (_: Throwable) {
+                return false
+            }
+            running.set(true)
+            thread = Thread({
+                try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (_: Throwable) {}
+                val readBuf = ByteArray(if (is16kMono) 640 else 4096)
+                val upBuf = if (is16kMono) ByteArray(readBuf.size * 6) else readBuf
+                while (running.get()) {
+                    val n = try {
+                        record.read(readBuf, 0, readBuf.size)
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                    if (n > 0) {
+                        val stereoBytes = if (is16kMono) {
+                            upsample16kMonoTo48kStereo(readBuf, n, upBuf)
+                        } else {
+                            n and 3.inv()
+                        }
+                        if (stereoBytes > 0) {
+                            pushBytes(upBuf, stereoBytes)
+                        }
+                    } else if (n < 0) {
+                        break
+                    } else {
+                        try { Thread.sleep(5) } catch (_: InterruptedException) { break }
+                    }
+                }
+            }, "Suryacast-AuxAudio").apply {
+                isDaemon = true
+                start()
+            }
+            return true
+        }
+
+        private fun pushBytes(src: ByteArray, len: Int) {
+            val count = minOf(len, ring.size) and 3.inv()
+            if (count <= 0) return
+            synchronized(ringLock) {
+                // Keep only most recent ~42ms to prevent call mix latency drift
+                val overflow = (ringCount + count) - ring.size
+                if (overflow > 0) {
+                    val drop = overflow and 3.inv()
+                    val actualDrop = minOf(drop, ringCount)
+                    ringHead = (ringHead + actualDrop) % ring.size
+                    ringCount -= actualDrop
+                }
+                val tail = (ringHead + ringCount) % ring.size
+                val first = minOf(count, ring.size - tail)
+                System.arraycopy(src, 0, ring, tail, first)
+                if (first < count) {
+                    System.arraycopy(src, first, ring, 0, count - first)
+                }
+                ringCount += count
+            }
+        }
+
+        fun readAvailable(dst: ByteArray, maxBytes: Int): Int {
+            synchronized(ringLock) {
+                val n = minOf(maxBytes, ringCount, dst.size) and 3.inv()
+                if (n <= 0) return 0
+                val first = minOf(n, ring.size - ringHead)
+                System.arraycopy(ring, ringHead, dst, 0, first)
+                if (first < n) {
+                    System.arraycopy(ring, 0, dst, first, n - first)
+                }
+                ringHead = (ringHead + n) % ring.size
+                ringCount -= n
+                return n
+            }
+        }
+
+        fun stop() {
+            running.set(false)
+            try { record.stop() } catch (_: Exception) {}
+            try { thread?.interrupt() } catch (_: Exception) {}
+            try { thread?.join(300) } catch (_: Exception) {}
+            thread = null
+            try { record.release() } catch (_: Exception) {}
+            try { onCleanup?.invoke() } catch (_: Throwable) {}
+        }
     }
 }
