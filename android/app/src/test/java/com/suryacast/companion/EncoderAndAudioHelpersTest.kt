@@ -113,4 +113,24 @@ class EncoderAndAudioHelpersTest {
         // Landscape via natural width > height at rotation 0
         assertTrue(ScreenCaptureService.computeIsLandscape(android.view.Surface.ROTATION_0, 2712, 1220))
     }
+
+    @Test
+    fun testComputeMissingPermissionsRespectsSdkAndGrantedFlags() {
+        assertArrayEquals(
+            arrayOf(android.Manifest.permission.RECORD_AUDIO),
+            MainActivity.computeMissingPermissions(32, hasRecordAudio = false, hasPostNotifications = false)
+        )
+        assertArrayEquals(
+            arrayOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.POST_NOTIFICATIONS),
+            MainActivity.computeMissingPermissions(33, hasRecordAudio = false, hasPostNotifications = false)
+        )
+        assertArrayEquals(
+            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+            MainActivity.computeMissingPermissions(36, hasRecordAudio = true, hasPostNotifications = false)
+        )
+        assertEquals(
+            0,
+            MainActivity.computeMissingPermissions(36, hasRecordAudio = true, hasPostNotifications = true).size
+        )
+    }
 }

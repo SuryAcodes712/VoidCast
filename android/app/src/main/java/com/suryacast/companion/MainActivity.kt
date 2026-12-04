@@ -1,12 +1,17 @@
 package com.suryacast.companion
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.View
@@ -15,6 +20,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,12 +30,31 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
 
     companion object {
         const val EXTRA_AUTO_PROMPT = "extra_auto_prompt"
+        private const val PREFS_PERMS = "suryacast_perm_prefs"
+        private const val KEY_PERMS_PROMPTED = "runtime_perms_prompted"
+
+        fun computeMissingPermissions(
+            sdkInt: Int,
+            hasRecordAudio: Boolean,
+            hasPostNotifications: Boolean
+        ): Array<String> {
+            val missing = mutableListOf<String>()
+            if (!hasRecordAudio) {
+                missing.add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (sdkInt >= Build.VERSION_CODES.TIRAMISU && !hasPostNotifications) {
+                missing.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            return missing.toTypedArray()
+        }
     }
 
     private lateinit var txtStatus: TextView
     private lateinit var txtPresetSummary: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var btnFindPc: Button
+    private lateinit var btnGrantPermissions: Button
+    private lateinit var btnBatteryOptimization: Button
     private lateinit var btnEnableTouchControl: Button
     private lateinit var btnStartCapture: Button
 
@@ -38,11 +63,17 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
     private var isStreaming = false
     private var isStarting = false
     private var isDiscovering = false
+    private var pendingAutoPromptAfterPerms = false
+    private var pendingCastAfterDiscovery = false
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        // Permissions processed
+        updatePermissionChecklistUi()
+        if (pendingAutoPromptAfterPerms && !isStreaming && !isStarting && !ScreenCaptureService.isStreamingActive) {
+            pendingAutoPromptAfterPerms = false
+            beginCaptureFlow(bypassDiscoveryIfMissing = true)
+        }
     }
 
     private val captureLauncher = registerForActivityResult(
@@ -69,11 +100,14 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         txtPresetSummary = findViewById(R.id.txtPresetSummary)
         progressBar = findViewById(R.id.progressBar)
         btnFindPc = findViewById(R.id.btnFindPc)
+        btnGrantPermissions = findViewById(R.id.btnGrantPermissions)
+        btnBatteryOptimization = findViewById(R.id.btnBatteryOptimization)
         btnEnableTouchControl = findViewById(R.id.btnEnableTouchControl)
         btnStartCapture = findViewById(R.id.btnStartCapture)
 
         ScreenCaptureService.stateListener = this
         syncUiWithStreamingState()
+        updatePermissionChecklistUi()
         updatePresetSummary(activeTarget)
 
         btnFindPc.setOnClickListener {
@@ -88,10 +122,16 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             if (isStreaming || ScreenCaptureService.isStreamingActive) {
                 stopScreenCaptureService()
             } else {
-                isStarting = true
-                txtStatus.text = "Starting screen capture..."
-                requestScreenCapture()
+                beginCaptureFlow(bypassDiscoveryIfMissing = false)
             }
+        }
+
+        btnGrantPermissions.setOnClickListener {
+            handleGrantPermissionsClick()
+        }
+
+        btnBatteryOptimization.setOnClickListener {
+            handleBatteryOptimizationClick()
         }
 
         btnEnableTouchControl.setOnClickListener {
@@ -103,14 +143,16 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             }
         }
 
-        // Request runtime permissions gracefully
-        val permissions = mutableListOf(android.Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        val isAutoPrompt = intent?.getBooleanExtra(EXTRA_AUTO_PROMPT, false) == true
+        val missing = getMissingRuntimePermissions()
+        if (missing.isNotEmpty()) {
+            markPermissionsPrompted()
+            pendingAutoPromptAfterPerms = isAutoPrompt
+            permissionsLauncher.launch(missing)
+        } else {
+            handleIncomingIntent(intent)
         }
-        permissionsLauncher.launch(permissions.toTypedArray())
 
-        handleIncomingIntent(intent)
         if (!isStreaming && activeTarget == null) {
             startDiscovery()
         }
@@ -127,13 +169,18 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
 
         val autoPrompt = intent.getBooleanExtra(EXTRA_AUTO_PROMPT, false)
         if (autoPrompt && !isStreaming && !isStarting && !ScreenCaptureService.isStreamingActive) {
+            val missing = getMissingRuntimePermissions()
+            if (missing.isNotEmpty()) {
+                pendingAutoPromptAfterPerms = true
+                markPermissionsPrompted()
+                permissionsLauncher.launch(missing)
+                return
+            }
             btnStartCapture.postDelayed({
                 if (!isStreaming && !isStarting && !ScreenCaptureService.isStreamingActive) {
-                    isStarting = true
-                    txtStatus.text = "Starting screen capture..."
-                    requestScreenCapture()
+                    beginCaptureFlow(bypassDiscoveryIfMissing = true)
                 }
-            }, 300)
+            }, 250)
         }
     }
 
@@ -141,10 +188,129 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
         super.onResume()
         ScreenCaptureService.stateListener = this
         syncUiWithStreamingState()
-        updateTouchControlButtonState()
+        updatePermissionChecklistUi()
         if (!isStreaming && !isStarting && !isDiscovering && activeTarget == null) {
             startDiscovery()
         }
+    }
+
+    private fun getMissingRuntimePermissions(): Array<String> {
+        val hasAudio = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasNotify = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return computeMissingPermissions(Build.VERSION.SDK_INT, hasAudio, hasNotify)
+    }
+
+    private fun markPermissionsPrompted() {
+        getSharedPreferences(PREFS_PERMS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PERMS_PROMPTED, true)
+            .apply()
+    }
+
+    private fun wasPermissionsPromptedBefore(): Boolean {
+        return getSharedPreferences(PREFS_PERMS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PERMS_PROMPTED, false)
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun handleGrantPermissionsClick() {
+        val missing = getMissingRuntimePermissions()
+        if (missing.isEmpty()) {
+            txtStatus.text = "Notifications & Audio permissions are already granted!"
+            updatePermissionChecklistUi()
+            return
+        }
+
+        val anyCanShowRationale = missing.any { ActivityCompat.shouldShowRequestPermissionRationale(this, it) }
+        if (!wasPermissionsPromptedBefore() || anyCanShowRationale) {
+            markPermissionsPrompted()
+            permissionsLauncher.launch(missing)
+        } else {
+            txtStatus.text = "Enable Notifications & Microphone in App Info > Permissions."
+            val appSettings = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)
+            )
+            startActivity(appSettings)
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun handleBatteryOptimizationClick() {
+        if (isIgnoringBatteryOptimizations()) {
+            txtStatus.text = "Background battery is already unrestricted!"
+            updatePermissionChecklistUi()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val reqIntent = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(reqIntent)
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun beginCaptureFlow(bypassDiscoveryIfMissing: Boolean) {
+        if (isStreaming || isStarting || ScreenCaptureService.isStreamingActive) return
+
+        // If user has never connected or found a PC yet, discover first so we don't waste Screen Cast prompt
+        if (activeTarget == null && !bypassDiscoveryIfMissing) {
+            if (isDiscovering) {
+                pendingCastAfterDiscovery = true
+                txtStatus.text = "Finding Windows PC before starting cast..."
+            } else {
+                pendingCastAfterDiscovery = true
+                startDiscovery()
+            }
+            return
+        }
+
+        isStarting = true
+        txtStatus.text = "Confirm Screen Cast prompt..."
+        requestScreenCapture()
+    }
+
+    private fun updatePermissionChecklistUi() {
+        val missing = getMissingRuntimePermissions()
+        if (missing.isEmpty()) {
+            btnGrantPermissions.text = "✅ Notifications & Audio Granted"
+            btnGrantPermissions.setTextColor(getColor(R.color.accent_green))
+        } else {
+            btnGrantPermissions.text = "⚠️ Tap to Allow Notifications & Audio"
+            btnGrantPermissions.setTextColor(getColor(R.color.accent_cyan))
+        }
+
+        if (isIgnoringBatteryOptimizations()) {
+            btnBatteryOptimization.text = "✅ Background Battery Unrestricted"
+            btnBatteryOptimization.setTextColor(getColor(R.color.accent_green))
+        } else {
+            btnBatteryOptimization.text = "🔋 Allow Background Mirroring (Recommended)"
+            btnBatteryOptimization.setTextColor(getColor(R.color.accent_cyan))
+        }
+
+        updateTouchControlButtonState()
     }
 
     private fun updateTouchControlButtonState() {
@@ -152,7 +318,7 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             btnEnableTouchControl.text = "✅ PC Mouse Control Active"
             btnEnableTouchControl.setTextColor(getColor(R.color.accent_green))
         } else {
-            btnEnableTouchControl.text = "🖱️ Enable PC Mouse Control"
+            btnEnableTouchControl.text = "🖱️ Enable PC Mouse Control (Optional)"
             btnEnableTouchControl.setTextColor(getColor(R.color.accent_cyan))
         }
     }
@@ -228,16 +394,29 @@ class MainActivity : AppCompatActivity(), ScreenCaptureService.Companion.StreamS
             btnStartCapture.isEnabled = true
 
             if (!isStreaming && !isStarting) {
+                val shouldAutoCast = pendingCastAfterDiscovery
+                pendingCastAfterDiscovery = false
                 if (result != null) {
                     activeTarget = result
                     val method = if (result.type == ServerDiscovery.ConnectionType.USB) "USB (0ms latency)" else "Wi-Fi"
                     val label = result.hostName ?: result.host
                     txtStatus.text = "Connected to $label via $method!"
                     updatePresetSummary(result)
+                    if (shouldAutoCast) {
+                        isStarting = true
+                        txtStatus.text = "Confirm Screen Cast prompt..."
+                        requestScreenCapture()
+                    }
                 } else {
-                    txtStatus.text = "Ready to Stream!"
+                    txtStatus.text = if (shouldAutoCast) {
+                        "PC not found. Open Suryacast on Windows and tap Start Screen Cast."
+                    } else {
+                        "Ready to Stream! Open Suryacast on Windows PC."
+                    }
                     updatePresetSummary(null)
                 }
+            } else {
+                pendingCastAfterDiscovery = false
             }
         }
     }

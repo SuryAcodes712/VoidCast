@@ -96,18 +96,67 @@
             android:backgroundTint="@color/primary_blue"
             android:textColor="@android:color/white"
             android:textSize="15sp"
-            android:layout_marginBottom="12dp" />
+            android:layout_marginBottom="16dp" />
 
-        <!-- Optional PC Mouse Control (Accessibility Opt-In) -->
-        <Button
-            android:id="@+id/btnEnableTouchControl"
+        <!-- Permissions & Device Readiness Checklist Card -->
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="46dp"
-            android:text="🖱️ Enable PC Mouse Control"
-            android:backgroundTint="@color/card_bg"
-            android:textColor="@color/accent_cyan"
-            android:textSize="13sp"
-            android:layout_marginBottom="20dp" />
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@color/card_bg"
+            android:padding="16dp"
+            android:layout_marginBottom="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Permissions &amp; Setup"
+                android:textColor="@color/text_light"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="10dp" />
+
+            <!-- Step 1: Notifications + Microphone -->
+            <Button
+                android:id="@+id/btnGrantPermissions"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="🔔 Allow Notifications &amp; Audio"
+                android:backgroundTint="@color/bg_dark"
+                android:textColor="@color/accent_cyan"
+                android:textSize="13sp"
+                android:gravity="start|center_vertical"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:layout_marginBottom="8dp" />
+
+            <!-- Step 2: Unrestricted Battery (Prevent HyperOS/OEM Kill) -->
+            <Button
+                android:id="@+id/btnBatteryOptimization"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="🔋 Allow Background Mirroring (Battery)"
+                android:backgroundTint="@color/bg_dark"
+                android:textColor="@color/accent_cyan"
+                android:textSize="13sp"
+                android:gravity="start|center_vertical"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:layout_marginBottom="8dp" />
+
+            <!-- Step 3: Optional PC Mouse Control (Accessibility Opt-In) -->
+            <Button
+                android:id="@+id/btnEnableTouchControl"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:text="🖱️ Enable PC Mouse Control"
+                android:backgroundTint="@color/bg_dark"
+                android:textColor="@color/accent_cyan"
+                android:textSize="13sp"
+                android:gravity="start|center_vertical"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp" />
+        </LinearLayout>
 
         <!-- Info Box -->
         <TextView

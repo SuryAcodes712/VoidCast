@@ -1,5 +1,6 @@
 package com.suryacast.companion
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -21,6 +23,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -145,7 +148,11 @@ class ScreenCaptureService : Service() {
                 val notification = buildNotification("Streaming to $host:$port")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     var fgsType = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val hasRecordAudio = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasRecordAudio) {
                         try {
                             fgsType = fgsType or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                         } catch (_: Exception) {}
@@ -325,8 +332,12 @@ class ScreenCaptureService : Service() {
                 // Also immediately align VirtualDisplay if rotation changed between consent dialog and startup
                 scheduleOrientationCheck(delayMs = 150L)
 
-                // Start AAC-LC Audio Capture safely on dedicated audio socket (or main socket fallback)
-                if (!adbAudioOverride.get()) {
+                // Start AAC-LC Audio Capture safely on dedicated audio socket if RECORD_AUDIO is granted
+                val canCaptureCompanionAudio = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!adbAudioOverride.get() && canCaptureCompanionAudio) {
                     startCompanionAudioCapture(projection, dedicatedAudioSocket, outputStream)
                 }
 

@@ -121,6 +121,38 @@ namespace Suryacast.Core.Adb
             return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
         }
 
+        private static string GetHashFilePath(string serial)
+        {
+            string safeSerial = string.Concat(serial.Split(Path.GetInvalidFileNameChars()));
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            return Path.Combine(baseDir, $".installed_hash_{safeSerial}.txt");
+        }
+
+        private static string? ReadCachedHash(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    return File.ReadAllText(path).Trim();
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static void WriteCachedHash(string path, string hash)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(hash))
+                {
+                    File.WriteAllText(path, hash);
+                }
+            }
+            catch { }
+        }
+
         /// <summary>
         /// Inspects Windows PnP registry to diagnose if an Android device is plugged in but in 'Charging only' mode.
         /// </summary>
@@ -257,11 +289,14 @@ namespace Suryacast.Core.Adb
                 return false;
             }
 
-            // Check if installed on device
+            // Check if installed on device and whether APK SHA-256 changed since last deploy
             var (_, pmOutput, _) = await RunAdbCommandAsync($"-s {serial} shell pm list packages {PACKAGE_NAME}");
             bool isInstalled = AdbParser.IsPackageInstalled(pmOutput, PACKAGE_NAME);
 
-            bool shouldInstall = !isInstalled || force;
+            string currentHash = ComputeFileSha256(apkPath);
+            string hashFilePath = GetHashFilePath(serial);
+            string? lastHash = ReadCachedHash(hashFilePath);
+            bool shouldInstall = force || AdbParser.ShouldInstall(isInstalled, currentHash, lastHash);
 
             if (shouldInstall)
             {
@@ -272,6 +307,7 @@ namespace Suryacast.Core.Adb
                 var (installCode, installOut, installErr) = await RunAdbCommandAsync($"-s {serial} install -r -d \"{apkPath}\"");
                 if (installCode == 0 && (installOut.Contains("Success") || !installErr.Contains("Failure")))
                 {
+                    WriteCachedHash(hashFilePath, currentHash);
                     progress?.Report("Companion app installed successfully!");
                 }
                 else
@@ -281,7 +317,7 @@ namespace Suryacast.Core.Adb
             }
             else
             {
-                progress?.Report("Companion app is already installed on phone. Preparing connection...");
+                progress?.Report("Companion app is up to date on phone. Preparing connection...");
             }
 
             // Setup high speed tunnel (Phone -> PC)
