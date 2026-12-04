@@ -204,9 +204,7 @@
 
                         <Separator Background="#262C3A" Margin="0,0,0,16"/>
 
-                        <CheckBox x:Name="ChkEnableTouch" Content="Forward PC Mouse to Phone" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,10"/>
-
-                        <CheckBox x:Name="ChkAdbAudio" Content="ADB Silent-Phone Audio (USB)" IsChecked="False" Foreground="#CBD5E1" Margin="0,0,0,18" Checked="ChkAdbAudio_Changed" Unchecked="ChkAdbAudio_Changed" ToolTip="Captures device audio via ADB (like scrcpy), muting phone speaker while playing full quality on PC. Requires USB Debugging."/>
+                        <CheckBox x:Name="ChkEnableTouch" Content="Forward PC Mouse to Phone" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,0,18"/>
 
                         <Border Background="#0F172A" CornerRadius="6" Padding="10" BorderBrush="#1E293B" BorderThickness="1">
                             <StackPanel>

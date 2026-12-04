@@ -40,8 +40,7 @@ namespace Suryacast.App
 
         private int _selectedPresetIndex = 0;
         private volatile bool _isUsbClient = false;
-        private volatile bool _isAdbAudioDesired = false;
-        private bool _suppressAdbAudioToggle = false;
+        private int _adbAudioAttemptInProgress = 0;
         private int _activeVideoWidth = 0;
         private int _activeVideoHeight = 0;
         private int _lastUiVideoWidth = 0;
@@ -144,6 +143,10 @@ namespace Suryacast.App
 
                     if (_server.IsClientConnected)
                     {
+                        if (!_adbAudioBridge.IsRunning)
+                        {
+                            await TryEnsureAdbAudioAsync().ConfigureAwait(false);
+                        }
                         await Task.Delay(5000, ct).ConfigureAwait(false);
                         continue;
                     }
@@ -359,11 +362,6 @@ namespace Suryacast.App
             BtnToggleServer.Style = (Style)FindResource("StopButton");
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFA, 0xCC, 0x15));
             TxtStatus.Text = "Ready — waiting for phone connection...";
-
-            if (_isAdbAudioDesired)
-            {
-                _ = StartAdbAudioAsync();
-            }
         }
 
         private void Server_OnClientConnected(System.Net.Sockets.TcpClient client)
@@ -378,14 +376,8 @@ namespace Suryacast.App
             _aacDecoder.Reset();
             _audioPlayer.Clear();
 
-            if (_isAdbAudioDesired)
-            {
-                _server?.SendAudioMode(true);
-                if (!_adbAudioBridge.IsRunning)
-                {
-                    Dispatcher.BeginInvoke(() => _ = StartAdbAudioAsync());
-                }
-            }
+            // Automatically switch to ADB silent-phone audio whenever an authorized ADB device is available
+            _ = Task.Run(() => TryEnsureAdbAudioAsync(), _windowCts.Token);
 
             string clientIp = client.Client.RemoteEndPoint?.ToString() ?? "Unknown";
             Dispatcher.BeginInvoke(() =>
@@ -398,6 +390,7 @@ namespace Suryacast.App
 
         private void Server_OnClientDisconnected()
         {
+            _ = _adbAudioBridge.StopAsync();
             _isUsbClient = false;
             _isPointerDownInVideo = false;
             Volatile.Write(ref _activeVideoWidth, 0);
@@ -592,81 +585,50 @@ namespace Suryacast.App
             }
         }
 
-        private async void ChkAdbAudio_Changed(object sender, RoutedEventArgs e)
+        private async Task TryEnsureAdbAudioAsync()
         {
-            if (_suppressAdbAudioToggle)
+            if (_windowCts.IsCancellationRequested ||
+                _server == null ||
+                !_server.IsRunning ||
+                !_server.IsClientConnected ||
+                _adbAudioBridge.IsRunning)
             {
                 return;
             }
 
-            bool enabled = ChkAdbAudio.IsChecked == true;
-            _isAdbAudioDesired = enabled;
-
-            if (enabled)
+            if (Interlocked.Exchange(ref _adbAudioAttemptInProgress, 1) != 0)
             {
-                await StartAdbAudioAsync();
-            }
-            else
-            {
-                await _adbAudioBridge.StopAsync();
-                lock (_aacDecodeLock)
-                {
-                    _aacDecoder.Reset();
-                }
-                _audioPlayer.Clear();
-                _server?.SendAudioMode(false);
-                TxtStatus.Text = "Companion Audio active (phone + PC).";
-            }
-        }
-
-        private async Task StartAdbAudioAsync()
-        {
-            if (_server == null || !_server.IsRunning)
-            {
-                TxtStatus.Text = "Start Listening first, then enable ADB Silent-Phone Audio.";
-                SetAdbAudioCheckboxUncheckedSafely();
                 return;
             }
-
-            ChkAdbAudio.IsEnabled = false;
-            var progress = new Progress<string>(status =>
-            {
-                TxtStatus.Text = status;
-            });
 
             try
             {
-                _server.SendAudioMode(true);
                 int targetPort = _server.AdbAudioPort > 0 ? _server.AdbAudioPort : ProtocolConstants.USB_AUDIO_PORT;
-                bool started = await _adbAudioBridge.StartAsync(targetPort, progress, _windowCts.Token);
-                if (!started && _isAdbAudioDesired)
+                bool started = await _adbAudioBridge
+                    .StartAsync(targetPort, status: null, _windowCts.Token)
+                    .ConfigureAwait(false);
+
+                if (started && _server != null && _server.IsClientConnected)
                 {
-                    SetAdbAudioCheckboxUncheckedSafely();
-                    _server?.SendAudioMode(false);
+                    _server.SendAudioMode(true);
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (_server != null && _server.IsClientConnected && _adbAudioBridge.IsRunning)
+                        {
+                            TxtStatus.Text = "Connected to Phone (Silent-Phone Audio Active)";
+                        }
+                    });
+                }
+                else if (started)
+                {
+                    await _adbAudioBridge.StopAsync().ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                if (_isAdbAudioDesired)
-                {
-                    SetAdbAudioCheckboxUncheckedSafely();
-                    _server?.SendAudioMode(false);
-                    TxtStatus.Text = $"ADB audio error: {ex.Message}";
-                }
-            }
+            catch { }
             finally
             {
-                ChkAdbAudio.IsEnabled = true;
+                Interlocked.Exchange(ref _adbAudioAttemptInProgress, 0);
             }
-        }
-
-        private void SetAdbAudioCheckboxUncheckedSafely()
-        {
-            _isAdbAudioDesired = false;
-            _suppressAdbAudioToggle = true;
-            ChkAdbAudio.IsChecked = false;
-            _suppressAdbAudioToggle = false;
         }
 
         private void Server_OnAdbAudioStateChanged(bool connected)
@@ -685,20 +647,15 @@ namespace Suryacast.App
 
         private void AdbAudioBridge_OnStopped(string reason)
         {
-            if (_windowCts.IsCancellationRequested || !_isAdbAudioDesired)
+            if (_windowCts.IsCancellationRequested)
             {
                 return;
             }
 
-            Dispatcher.BeginInvoke(() =>
+            if (_server != null && _server.IsClientConnected)
             {
-                if (_isAdbAudioDesired)
-                {
-                    SetAdbAudioCheckboxUncheckedSafely();
-                    _server?.SendAudioMode(false);
-                    TxtStatus.Text = $"ADB audio stopped ({reason}); reverted to Companion Audio.";
-                }
-            });
+                _server.SendAudioMode(false);
+            }
         }
 
 
