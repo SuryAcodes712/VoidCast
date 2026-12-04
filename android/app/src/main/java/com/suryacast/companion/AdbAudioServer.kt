@@ -228,21 +228,35 @@ object AdbAudioServer {
             )
             engine = captureEngine
 
-            // 1. Prefer REMOTE_SUBMIX with shell ActivityThread context (works Android 10-16 and mutes phone speaker)
-            var methodLabel = "REMOTE_SUBMIX"
-            var started = captureEngine.startRemoteSubmixCapture(shellContext, out)
-            if (!started && Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
-                // Android 11 foreground shell workaround before retrying REMOTE_SUBMIX
-                try {
-                    Runtime.getRuntime()
-                        .exec(arrayOf("am", "start", "-n", "com.android.shell/.HeapDumpActivity", "--activity-no-history"))
-                        .waitFor()
-                    Thread.sleep(200)
-                } catch (_: Throwable) {}
-                started = captureEngine.startRemoteSubmixCapture(shellContext, out)
+            var methodLabel = ""
+            var started = false
+
+            // 1. On Android 13+ (SDK 33+), prefer scrcpy AudioPlaybackCapture (ROUTE_FLAG_LOOP_BACK across all
+            // 13 usages incl. MEDIA, GAME, VOICE_COMMUNICATION). Unlike REMOTE_SUBMIX, AudioPolicy overrides
+            // game setSpeakerphoneOn(true) in MODE_IN_COMMUNICATION so game + friend voice don't leak to speaker.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                methodLabel = "AudioPolicy"
+                started = captureEngine.startAudioPolicyPlaybackCapture(shellContext, out)
             }
-            // 2. Fallback to AudioPolicy playback capture (ROUTE_FLAG_LOOP_BACK)
+
+            // 2. REMOTE_SUBMIX (primary on Android 10-12, fallback on 13+)
             if (!started) {
+                methodLabel = "REMOTE_SUBMIX"
+                started = captureEngine.startRemoteSubmixCapture(shellContext, out)
+                if (!started && Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
+                    // Android 11 foreground shell workaround before retrying REMOTE_SUBMIX
+                    try {
+                        Runtime.getRuntime()
+                            .exec(arrayOf("am", "start", "-n", "com.android.shell/.HeapDumpActivity", "--activity-no-history"))
+                            .waitFor()
+                        Thread.sleep(200)
+                    } catch (_: Throwable) {}
+                    started = captureEngine.startRemoteSubmixCapture(shellContext, out)
+                }
+            }
+
+            // 3. Final fallback to AudioPolicy on pre-13 if REMOTE_SUBMIX failed
+            if (!started && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 methodLabel = "AudioPolicy"
                 started = captureEngine.startAudioPolicyPlaybackCapture(shellContext, out)
             }
