@@ -123,5 +123,24 @@ namespace Suryacast.Core.Tests
             GC.KeepAlive(leaked);
             leaked?.Dispose();
         }
+
+        [Fact]
+        public void ApkHttpServer_BusyPortFallsBackToEphemeralPortAndGeneratesValidQrPng()
+        {
+            using var blocker = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Any, 0);
+            blocker.Start();
+            int busyPort = ((System.Net.IPEndPoint)blocker.LocalEndpoint).Port;
+
+            using var server = new Suryacast.Core.Adb.ApkHttpServer(port: busyPort);
+            server.Start();
+
+            Assert.True(server.IsRunning, "ApkHttpServer should fall back to an ephemeral port if configured port is busy.");
+            Assert.NotEqual(busyPort, server.Port);
+            Assert.True(server.Port > 0);
+
+            byte[] png = Suryacast.Core.Adb.ApkHttpServer.BuildQrPngBytes(server.GetDownloadUrl());
+            Assert.True(png.Length > 32);
+            Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47 }, png[..4]);
+        }
     }
 }

@@ -64,8 +64,18 @@ namespace Suryacast.Core.Adb
             try
             {
                 _cts = new CancellationTokenSource();
-                _listener = new TcpListener(IPAddress.Any, _configuredPort);
-                _listener.Start();
+                try
+                {
+                    _listener = new TcpListener(IPAddress.Any, _configuredPort);
+                    _listener.Start();
+                }
+                catch (SocketException) when (_configuredPort != 0)
+                {
+                    _listener?.Stop();
+                    _listener = new TcpListener(IPAddress.Any, 0);
+                    _listener.Start();
+                }
+
                 Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
                 IsRunning = true;
 
@@ -73,6 +83,8 @@ namespace Suryacast.Core.Adb
             }
             catch (Exception)
             {
+                _listener?.Stop();
+                _listener = null;
                 IsRunning = false;
             }
         }

@@ -296,10 +296,54 @@ namespace Suryacast.App
             try
             {
                 bool success = await Task.Run(() => _adbService.DeployOrUpdateCompanionAsync(progress, force: true));
-                if (success && (_server == null || !_server.IsRunning))
+                if (success)
+                {
+                    if (_server == null || !_server.IsRunning)
+                    {
+                        BtnToggleServer_Click(this, new RoutedEventArgs());
+                    }
+                    return;
+                }
+
+                string adbHint = TxtStatus.Text;
+                string? apkPath = _adbService.FindApkPath();
+                if (string.IsNullOrEmpty(apkPath) || !File.Exists(apkPath))
+                {
+                    TxtStatus.Text = "Phone app APK not found next to Suryacast.exe.";
+                    return;
+                }
+
+                if (_server == null || !_server.IsRunning)
                 {
                     BtnToggleServer_Click(this, new RoutedEventArgs());
                 }
+
+                using var apkHttp = new ApkHttpServer(
+                    port: 8889,
+                    customApkPath: apkPath,
+                    videoPort: ProtocolConstants.DEFAULT_PORT,
+                    audioControlPort: ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT);
+                apkHttp.Start();
+
+                if (!apkHttp.IsRunning)
+                {
+                    TxtStatus.Text = "Could not start Wi-Fi phone installer server.";
+                    return;
+                }
+
+                string downloadUrl = apkHttp.GetDownloadUrl();
+                byte[] qrBytes = ApkHttpServer.BuildQrPngBytes(downloadUrl);
+                TxtStatus.Text = $"Scan QR on phone: {downloadUrl}";
+
+                var qrDialog = new QrInstallWindow(qrBytes, downloadUrl, adbHint)
+                {
+                    Owner = this
+                };
+                qrDialog.ShowDialog();
+
+                TxtStatus.Text = _server != null && _server.IsClientConnected
+                    ? "Phone Connected!"
+                    : "Listening — open Suryacast on phone or plug in USB.";
             }
             catch (Exception ex)
             {
