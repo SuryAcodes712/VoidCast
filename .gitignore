@@ -15,4 +15,5 @@ release/
 audiomobile/
 .worktrees/
 windows/native/
+windows/src/Suryacast.Installer/Payload/
 dist/

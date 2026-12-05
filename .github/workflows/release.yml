@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag version (e.g. v1.0.0)'
+        description: 'Release tag version (e.g. v1.0.1)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.1'
 
 permissions:
   contents: write
 
 jobs:
   build-and-release:
-    name: Build Android APK & Windows x64 Package
+    name: Build Android APK, Windows Portable ZIP & Windows Setup EXE
     runs-on: windows-latest
 
     steps:
@@ -55,12 +55,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path "windows\native", "tools\platform-tools", "stage_win", "release_assets" | Out-Null
+          New-Item -ItemType Directory -Force -Path "windows\native", "tools\platform-tools", "stage_win", "stage_setup", "release_assets" | Out-Null
 
-          $ffmpegZip = "$env:RUNNER_TEMP\ffmpeg-shared.zip"
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip" -OutFile $ffmpegZip
+          $ffmpegZip = "$env:RUNNER_TEMP\ffmpeg-7.1-shared.zip"
+          Invoke-WebRequest -Uri "https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-full_build-shared.zip" -OutFile $ffmpegZip
           Expand-Archive -Path $ffmpegZip -DestinationPath "$env:RUNNER_TEMP\ffmpeg" -Force
-          Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter "*.dll" | Copy-Item -Destination "windows\native" -Force
+          Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter "*.dll" |
+            Where-Object { $_.Name -match "^(avcodec-61|avutil-59|swresample-5|swscale-8)\.dll$" } |
+            Copy-Item -Destination "windows\native" -Force
 
           $ptZip = "$env:RUNNER_TEMP\platform-tools.zip"
           Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip
@@ -69,13 +71,13 @@ jobs:
             Copy-Item "$env:RUNNER_TEMP\pt\platform-tools\$f" -Destination "tools\platform-tools\$f" -Force
           }
 
-      - name: Publish self-contained Windows x64 app & package release assets
+      - name: Publish Windows Portable ZIP, Setup EXE & Android APK
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.meta.outputs.version }}"
 
-          dotnet publish windows/src/Suryacast.App/Suryacast.App.csproj -c Release -r win-x64 --self-contained true -o stage_win
+          dotnet publish windows/src/Suryacast.App/Suryacast.App.csproj -c Release -r win-x64 --self-contained true -p:Version=$ver -p:AssemblyVersion=$ver.0 -p:FileVersion=$ver.0 -o stage_win
           Remove-Item "stage_win\*.pdb" -Force -ErrorAction SilentlyContinue
 
           Copy-Item "tools\platform-tools\*" -Destination "stage_win" -Force
@@ -87,7 +89,20 @@ jobs:
           Copy-Item $apkSource -Destination $apkOut -Force
           Compress-Archive -Path "stage_win\*" -DestinationPath $winZip -Force
 
-          Get-ChildItem "release_assets" -File | Sort-Object Name | ForEach-Object {
+          New-Item -ItemType Directory -Force -Path "windows\src\Suryacast.Installer\Payload" | Out-Null
+          Copy-Item $winZip -Destination "windows\src\Suryacast.Installer\Payload\VoidCast-Windows-x64.zip" -Force
+
+          dotnet publish windows/src/Suryacast.Installer/Suryacast.Installer.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:Version=$ver -p:AssemblyVersion=$ver.0 -p:FileVersion=$ver.0 `
+            -o stage_setup
+
+          Copy-Item "stage_setup\VoidCast-Setup.exe" -Destination "release_assets\VoidCast-Setup-v$ver.exe" -Force
+
+          Get-ChildItem "release_assets" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
           } | Set-Content -Path "release_assets\SHA256SUMS.txt" -Encoding ascii

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>VoidCast-Setup</AssemblyName>
+    <RootNamespace>Suryacast.Installer</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationTitle>VoidCast Setup</ApplicationTitle>
+    <ApplicationIcon>..\Suryacast.App\Assets\Suryacast.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Version>1.0.1</Version>
+    <AssemblyVersion>1.0.1.0</AssemblyVersion>
+    <FileVersion>1.0.1.0</FileVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="..\Suryacast.App\Assets\Suryacast.ico" Link="Assets\Suryacast.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Payload\VoidCast-Windows-x64.zip" Condition="Exists('Payload\VoidCast-Windows-x64.zip')" LogicalName="VoidCast.Payload.zip" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Suryacast.Core\Suryacast.Core.csproj" />
+  </ItemGroup>
+
+</Project>
