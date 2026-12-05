@@ -68,7 +68,7 @@ namespace Suryacast.Core.Tests
         }
 
         [Fact]
-        public async System.Threading.Tasks.Task SingleInstanceCoordinator_SecondInstanceFailsLockAndSignalsPrimary()
+        public void SingleInstanceCoordinator_SecondInstanceFailsLockAndSignalsPrimary()
         {
             string key = $"SuryacastTest_{Guid.NewGuid():N}";
             using var primary = new Suryacast.Core.App.SingleInstanceCoordinator(key);
@@ -77,12 +77,17 @@ namespace Suryacast.Core.Tests
             using var activated = new System.Threading.ManualResetEventSlim(false);
             primary.StartActivationListener(() => activated.Set());
 
-            // Acquire secondary lock on another thread (Win32 Mutex is reentrant on the same thread).
-            var (secondaryIsPrimary, signaled) = await System.Threading.Tasks.Task.Run(() =>
+            // Dedicated OS thread guarantees non-reentrant lock acquisition attempt.
+            bool secondaryIsPrimary = true;
+            bool signaled = false;
+            var secondaryThread = new System.Threading.Thread(() =>
             {
                 using var secondary = new Suryacast.Core.App.SingleInstanceCoordinator(key);
-                return (secondary.IsPrimaryInstance, secondary.SignalExistingInstance(2000));
+                secondaryIsPrimary = secondary.IsPrimaryInstance;
+                signaled = secondary.SignalExistingInstance(2000);
             });
+            secondaryThread.Start();
+            secondaryThread.Join();
 
             Assert.False(secondaryIsPrimary);
             Assert.True(signaled);
@@ -141,6 +146,55 @@ namespace Suryacast.Core.Tests
             byte[] png = Suryacast.Core.Adb.ApkHttpServer.BuildQrPngBytes(server.GetDownloadUrl());
             Assert.True(png.Length > 32);
             Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47 }, png[..4]);
+        }
+
+        [Fact]
+        public void QrInstallWindow_UsesAutoHeightToAvoidClippingQrCode()
+        {
+            string root = FindRepoRoot();
+            string qrXaml = File.ReadAllText(Path.Combine(root, "windows", "src", "Suryacast.App", "QrInstallWindow.xaml"));
+            Assert.Contains("SizeToContent=\"Height\"", qrXaml);
+            Assert.DoesNotContain("Height=\"560\"", qrXaml);
+        }
+
+        [Fact]
+        public void SingleInstanceCoordinator_ScopesPipePerSessionAndSurvivesPipeContentionCleanly()
+        {
+            string key = $"SuryacastTest_{Guid.NewGuid():N}";
+            using var coordinator = new Suryacast.Core.App.SingleInstanceCoordinator(key);
+            int sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            Assert.Contains($"_S{sessionId}_", coordinator.PipeName);
+
+            using var occupyingServer = new System.IO.Pipes.NamedPipeServerStream(
+                coordinator.PipeName,
+                System.IO.Pipes.PipeDirection.In,
+                1,
+                System.IO.Pipes.PipeTransmissionMode.Byte,
+                System.IO.Pipes.PipeOptions.Asynchronous);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            coordinator.StartActivationListener(() => { });
+            System.Threading.Thread.Sleep(120);
+            coordinator.Dispose();
+            sw.Stop();
+
+            Assert.True(sw.ElapsedMilliseconds < 2000, "Disposing under pipe contention should return promptly without deadlock.");
+        }
+
+        [Fact]
+        public void MainWindow_DeployPhoneAwaitsEnsureServerStartedWithoutReadingStatusText()
+        {
+            string root = FindRepoRoot();
+            string cs = File.ReadAllText(Path.Combine(root, "windows", "src", "Suryacast.App", "MainWindow.xaml.cs"));
+            Assert.Contains("EnsureServerStartedAsync()", cs);
+
+            int startIdx = cs.IndexOf("BtnDeployPhone_Click", StringComparison.Ordinal);
+            int endIdx = cs.IndexOf("private async void BtnToggleServer_Click", startIdx, StringComparison.Ordinal);
+            string deployMethod = cs.Substring(startIdx, endIdx - startIdx);
+
+            Assert.Contains("await EnsureServerStartedAsync()", deployMethod);
+            Assert.DoesNotContain("BtnToggleServer_Click(", deployMethod);
+            Assert.DoesNotContain("string adbHint = TxtStatus.Text", deployMethod);
         }
     }
 }

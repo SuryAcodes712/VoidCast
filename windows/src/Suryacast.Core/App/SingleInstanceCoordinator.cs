@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Text;
@@ -23,6 +24,7 @@ namespace Suryacast.Core.App
         private bool _disposed;
 
         public bool IsPrimaryInstance => _ownsMutex;
+        public string PipeName { get; }
 
         public SingleInstanceCoordinator(string instanceKey = "Suryacast4K_SingleInstance")
         {
@@ -30,6 +32,8 @@ namespace Suryacast.Core.App
                 throw new ArgumentException("Instance key cannot be empty.", nameof(instanceKey));
 
             _instanceKey = instanceKey;
+            int sessionId = Process.GetCurrentProcess().SessionId;
+            PipeName = $"{_instanceKey}_S{sessionId}_Pipe";
             _mutex = new Mutex(initiallyOwned: true, $@"Local\{_instanceKey}_Mutex", out bool createdNew);
 
             if (createdNew)
@@ -60,7 +64,6 @@ namespace Suryacast.Core.App
 
             _listenerCts = new CancellationTokenSource();
             CancellationToken ct = _listenerCts.Token;
-            string pipeName = $@"{_instanceKey}_Pipe";
 
             _listenerTask = Task.Run(async () =>
             {
@@ -69,7 +72,7 @@ namespace Suryacast.Core.App
                     try
                     {
                         using var server = new NamedPipeServerStream(
-                            pipeName,
+                            PipeName,
                             PipeDirection.In,
                             1,
                             PipeTransmissionMode.Byte,
@@ -92,6 +95,14 @@ namespace Suryacast.Core.App
                     {
                         if (ct.IsCancellationRequested)
                             break;
+                        try
+                        {
+                            await Task.Delay(200, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
                     }
                 }
             }, ct);
@@ -107,7 +118,7 @@ namespace Suryacast.Core.App
 
             try
             {
-                using var client = new NamedPipeClientStream(".", $@"{_instanceKey}_Pipe", PipeDirection.Out);
+                using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
                 client.Connect(timeoutMs);
                 using var writer = new StreamWriter(client, Encoding.UTF8, bufferSize: 128, leaveOpen: true);
                 writer.WriteLine(ActivationCommand);

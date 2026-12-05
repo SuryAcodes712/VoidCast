@@ -287,9 +287,11 @@ namespace Suryacast.App
         {
             BtnDeployPhone.IsEnabled = false;
             TxtStatus.Text = "Checking connected phone...";
+            string latestAdbStatus = "No USB debugging phone detected.";
 
             var progress = new Progress<string>(status =>
             {
+                latestAdbStatus = status;
                 TxtStatus.Text = status;
             });
 
@@ -300,12 +302,11 @@ namespace Suryacast.App
                 {
                     if (_server == null || !_server.IsRunning)
                     {
-                        BtnToggleServer_Click(this, new RoutedEventArgs());
+                        await EnsureServerStartedAsync();
                     }
                     return;
                 }
 
-                string adbHint = TxtStatus.Text;
                 string? apkPath = _adbService.FindApkPath();
                 if (string.IsNullOrEmpty(apkPath) || !File.Exists(apkPath))
                 {
@@ -315,7 +316,7 @@ namespace Suryacast.App
 
                 if (_server == null || !_server.IsRunning)
                 {
-                    BtnToggleServer_Click(this, new RoutedEventArgs());
+                    await EnsureServerStartedAsync();
                 }
 
                 using var apkHttp = new ApkHttpServer(
@@ -335,7 +336,7 @@ namespace Suryacast.App
                 byte[] qrBytes = ApkHttpServer.BuildQrPngBytes(downloadUrl);
                 TxtStatus.Text = $"Scan QR on phone: {downloadUrl}";
 
-                var qrDialog = new QrInstallWindow(qrBytes, downloadUrl, adbHint)
+                var qrDialog = new QrInstallWindow(qrBytes, downloadUrl, latestAdbStatus)
                 {
                     Owner = this
                 };
@@ -385,6 +386,21 @@ namespace Suryacast.App
                 return;
             }
 
+            try
+            {
+                await EnsureServerStartedAsync();
+            }
+            catch (Exception ex)
+            {
+                TxtStatus.Text = $"Server Start Error: {ex.Message}";
+            }
+        }
+
+        private async Task EnsureServerStartedAsync()
+        {
+            if (_server != null && _server.IsRunning)
+                return;
+
             int port = ProtocolConstants.DEFAULT_PORT;
             int audioPort = ProtocolConstants.DEFAULT_AUDIO_CONTROL_PORT;
 
@@ -392,14 +408,24 @@ namespace Suryacast.App
             _aacDecoder.Reset();
             _audioPlayer.Clear();
 
-            _server = new TcpReceiverServer(IPAddress.Any, port, audioPort, ProtocolConstants.USB_AUDIO_PORT);
-            _server.OnClientConnected += Server_OnClientConnected;
-            _server.OnClientDisconnected += Server_OnClientDisconnected;
-            _server.OnAdbAudioStateChanged += Server_OnAdbAudioStateChanged;
-            _server.OnFrameReceived += Server_OnFrameReceived;
-            _server.OnError += Server_OnError;
+            var server = new TcpReceiverServer(IPAddress.Any, port, audioPort, ProtocolConstants.USB_AUDIO_PORT);
+            server.OnClientConnected += Server_OnClientConnected;
+            server.OnClientDisconnected += Server_OnClientDisconnected;
+            server.OnAdbAudioStateChanged += Server_OnAdbAudioStateChanged;
+            server.OnFrameReceived += Server_OnFrameReceived;
+            server.OnError += Server_OnError;
 
-            await _server.StartAsync();
+            try
+            {
+                await server.StartAsync();
+            }
+            catch
+            {
+                server.Stop();
+                throw;
+            }
+
+            _server = server;
             StartDiscoveryResponder(port, _server.AudioControlPort);
 
             BtnToggleServer.Content = "Stop Listening";

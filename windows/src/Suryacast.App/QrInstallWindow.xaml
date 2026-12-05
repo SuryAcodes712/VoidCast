@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Install Suryacast Companion on Phone"
         Icon="pack://application:,,,/Assets/Suryacast.ico"
-        Width="440" Height="560"
+        Width="440" SizeToContent="Height" MinHeight="520" MaxHeight="740"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         Background="#0F1117" Foreground="#E1E7EF">
