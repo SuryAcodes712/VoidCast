@@ -26,8 +26,8 @@
 ## How to Use
 
 ### 1. Install & Open on Windows
-- **From GitHub Releases (1-Click Setup):** Download **`VoidCast-Setup-v*.exe`** from [Releases](https://github.com/SuryAcodes712/VoidCast/releases) and double-click it — it installs to `%LocalAppData%\Programs\VoidCast`, creates **Desktop** and **Start Menu** **Suryacast 4K** icons, registers in **Installed apps**, and launches automatically.
-- **After Install:** Launch **Suryacast 4K** anytime from your **Desktop** or **Start Menu** icon.
+- **From GitHub Releases (1-Click Setup):** Download **`VoidCast-Setup-v*.exe`** from [Releases](https://github.com/SuryAcodes712/VoidCast/releases) and double-click it *(if Windows SmartScreen appears, click **More info → Run anyway**)*. It installs to `%LocalAppData%\Programs\VoidCast`, creates **Desktop** and **Start Menu** **Suryacast 4K** icons, registers in Windows **Installed apps**, and launches automatically.
+- **After Install:** Launch **Suryacast 4K** anytime from your **Desktop** or **Start Menu** icon. Uninstall anytime from Windows **Settings → Apps → Installed apps** (`VoidCast (Suryacast 4K)`).
 - The app opens straight into listening mode (`Stop Listening` active, status `"Ready — waiting for phone connection..."`).
 
 ### 2. Connect Your Phone
@@ -61,16 +61,21 @@
 ## Project Structure
 
 ```text
-├── android/      Android Companion app (Kotlin, minSdk 24, targetSdk 34)
-├── windows/      Windows WPF receiver, core networking/ADB library, and xUnit tests (.NET 8)
-├── docs/         Design specifications and implementation plans
+├── .github/workflows/release.yml   Automated VoidCast-Setup release workflow
+├── android/                        Android Companion app (Kotlin, minSdk 24, targetSdk 34)
+├── windows/
+│   ├── src/Suryacast.App/          Windows WPF receiver (OBS Clean Mode, QR fallback)
+│   ├── src/Suryacast.Core/         Protocol, ADB bridge, network, and installer core
+│   ├── src/Suryacast.Installer/    Single-file VoidCast-Setup.exe Windows installer
+│   └── tests/Suryacast.Core.Tests/ xUnit test suite
+├── docs/                           Design specifications and implementation plans
 ├── CONTEXT.md
 ├── HOW_TO_BUILD.md
 ├── DEPLOYMENT.md
 └── AUTOMATIC_CONNECTION.md
 ```
 
-*(Note: local build outputs such as `release/` and `*.apk` are excluded via `.gitignore`.)*
+*(Note: local build outputs and payloads such as `release/`, `dist/`, `windows/native/`, `windows/src/Suryacast.Installer/Payload/`, and `*.apk` are excluded via `.gitignore`.)*
 
 ---
 
@@ -93,8 +98,8 @@ cd android
 ```
 Output APK: `android/app/build/outputs/apk/debug/app-debug.apk` (copy into `release/app-debug.apk` for Windows auto-deploy and QR install).
 
-### Desktop & Start Menu Shortcut (Optional)
-After publishing to `release/`, create Windows `.lnk` shortcuts pointing to `release\Suryacast.exe` with `WorkingDirectory` set to `release\` and `IconLocation` set to `release\Suryacast.exe,0` so **Suryacast 4K** launches directly from your Desktop or Start Menu.
+### Packaging the Single-Click Installer
+To build `VoidCast-Setup.exe` from source, publish `Suryacast.App` (self-contained `win-x64`) together with `adb.exe` + `app-debug.apk` into `windows/src/Suryacast.Installer/Payload/VoidCast-Windows-x64.zip`, then publish `Suryacast.Installer.csproj` with `-p:PublishSingleFile=true` (see [.github/workflows/release.yml](.github/workflows/release.yml) for the exact steps).
 
 ---
 
