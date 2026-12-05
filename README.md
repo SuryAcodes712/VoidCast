@@ -2,7 +2,7 @@
 
 **Low-latency Android-to-Windows screen mirroring & internal audio capture for gaming and OBS Studio.**
 
-> **Downloads:** Grab **`VoidCast-Setup-v*.exe`** (1-click Windows installer), **`VoidCast-Windows-x64-v*.zip`** (portable ZIP), and **`VoidCast-Android-v*.apk`** from [GitHub Releases](https://github.com/SuryAcodes712/VoidCast/releases).
+> **Downloads:** Grab **`VoidCast-Setup-v*.exe`** (all-in-one Windows installer with ADB + Android companion APK built in) from [GitHub Releases](https://github.com/SuryAcodes712/VoidCast/releases).
 
 ---
 
@@ -27,7 +27,7 @@
 
 ### 1. Install & Open on Windows
 - **From GitHub Releases (1-Click Setup):** Download **`VoidCast-Setup-v*.exe`** from [Releases](https://github.com/SuryAcodes712/VoidCast/releases) and double-click it — it installs to `%LocalAppData%\Programs\VoidCast`, creates **Desktop** and **Start Menu** **Suryacast 4K** icons, registers in **Installed apps**, and launches automatically.
-- **Portable / Local:** Launch **Suryacast 4K** from your **Desktop** / **Start Menu** icon (or unzip **`VoidCast-Windows-x64-v*.zip`** and run `Suryacast.exe`).
+- **After Install:** Launch **Suryacast 4K** anytime from your **Desktop** or **Start Menu** icon.
 - The app opens straight into listening mode (`Stop Listening` active, status `"Ready — waiting for phone connection..."`).
 
 ### 2. Connect Your Phone

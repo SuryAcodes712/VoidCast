@@ -71,7 +71,7 @@ jobs:
             Copy-Item "$env:RUNNER_TEMP\pt\platform-tools\$f" -Destination "tools\platform-tools\$f" -Force
           }
 
-      - name: Publish Windows Portable ZIP, Setup EXE & Android APK
+      - name: Package VoidCast Setup EXE
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -84,9 +84,7 @@ jobs:
           $apkSource = "android\app\build\outputs\apk\debug\app-debug.apk"
           Copy-Item $apkSource -Destination "stage_win\app-debug.apk" -Force
 
-          $apkOut = "release_assets\VoidCast-Android-v$ver.apk"
-          $winZip = "release_assets\VoidCast-Windows-x64-v$ver.zip"
-          Copy-Item $apkSource -Destination $apkOut -Force
+          $winZip = "stage_setup\VoidCast-Windows-x64.zip"
           Compress-Archive -Path "stage_win\*" -DestinationPath $winZip -Force
 
           New-Item -ItemType Directory -Force -Path "windows\src\Suryacast.Installer\Payload" | Out-Null
@@ -101,11 +99,6 @@ jobs:
             -o stage_setup
 
           Copy-Item "stage_setup\VoidCast-Setup.exe" -Destination "release_assets\VoidCast-Setup-v$ver.exe" -Force
-
-          Get-ChildItem "release_assets" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
-          } | Set-Content -Path "release_assets\SHA256SUMS.txt" -Encoding ascii
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
