@@ -3,13 +3,26 @@ using System.IO;
 using System.Windows;
 using System.Windows.Threading;
 using Suryacast.App.Rendering;
+using Suryacast.Core.App;
 
 namespace Suryacast.App
 {
     public partial class App : Application
     {
+        private SingleInstanceCoordinator? _singleInstance;
+
         protected override void OnStartup(StartupEventArgs e)
         {
+            _singleInstance = new SingleInstanceCoordinator();
+            if (!_singleInstance.IsPrimaryInstance)
+            {
+                _singleInstance.SignalExistingInstance();
+                _singleInstance.Dispose();
+                _singleInstance = null;
+                Shutdown(0);
+                return;
+            }
+
             base.OnStartup(e);
 
             // Register unhandled exception handlers FIRST
@@ -52,6 +65,31 @@ namespace Suryacast.App
             var mainWindow = new MainWindow();
             MainWindow = mainWindow;
             mainWindow.Show();
+
+            _singleInstance?.StartActivationListener(() => Dispatcher.BeginInvoke(() => ActivateExistingWindow()));
+        }
+
+        private void ActivateExistingWindow()
+        {
+            if (MainWindow is not Window win)
+                return;
+
+            if (win.WindowState == WindowState.Minimized)
+                win.WindowState = WindowState.Normal;
+
+            win.Show();
+            bool wasTopmost = win.Topmost;
+            win.Topmost = true;
+            win.Topmost = wasTopmost;
+            win.Activate();
+            win.Focus();
+        }
+
+        protected override void OnExit(ExitEventArgs e)
+        {
+            _singleInstance?.Dispose();
+            _singleInstance = null;
+            base.OnExit(e);
         }
     }
 }

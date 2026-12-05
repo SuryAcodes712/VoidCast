@@ -66,5 +66,62 @@ namespace Suryacast.Core.Tests
             Assert.Contains("Assets\\Suryacast.ico", csproj);
             Assert.Contains("pack://application:,,,/Assets/Suryacast.ico", xaml);
         }
+
+        [Fact]
+        public async System.Threading.Tasks.Task SingleInstanceCoordinator_SecondInstanceFailsLockAndSignalsPrimary()
+        {
+            string key = $"SuryacastTest_{Guid.NewGuid():N}";
+            using var primary = new Suryacast.Core.App.SingleInstanceCoordinator(key);
+            Assert.True(primary.IsPrimaryInstance);
+
+            using var activated = new System.Threading.ManualResetEventSlim(false);
+            primary.StartActivationListener(() => activated.Set());
+
+            // Acquire secondary lock on another thread (Win32 Mutex is reentrant on the same thread).
+            var (secondaryIsPrimary, signaled) = await System.Threading.Tasks.Task.Run(() =>
+            {
+                using var secondary = new Suryacast.Core.App.SingleInstanceCoordinator(key);
+                return (secondary.IsPrimaryInstance, secondary.SignalExistingInstance(2000));
+            });
+
+            Assert.False(secondaryIsPrimary);
+            Assert.True(signaled);
+            Assert.True(activated.Wait(2000), "Primary instance activation callback was not invoked.");
+        }
+
+        [Fact]
+        public void SingleInstanceCoordinator_ReleasesLockOnDisposeAndHandlesNoListenerGracefully()
+        {
+            string key = $"SuryacastTest_{Guid.NewGuid():N}";
+            var first = new Suryacast.Core.App.SingleInstanceCoordinator(key);
+            Assert.True(first.IsPrimaryInstance);
+            Assert.False(first.SignalExistingInstance(150)); // No pipe server started
+            first.Dispose();
+
+            using var replacement = new Suryacast.Core.App.SingleInstanceCoordinator(key);
+            Assert.True(replacement.IsPrimaryInstance);
+        }
+
+        [Fact]
+        public void SingleInstanceCoordinator_RecoversAbandonedMutexCleanly()
+        {
+            string key = $"SuryacastTest_{Guid.NewGuid():N}";
+            string mutexName = $@"Local\{key}_Mutex";
+            System.Threading.Mutex? leaked = null;
+
+            // Dedicated OS thread terminates without releasing Mutex -> Windows marks it abandoned.
+            var ownerThread = new System.Threading.Thread(() =>
+            {
+                leaked = new System.Threading.Mutex(true, mutexName, out bool created);
+                Assert.True(created);
+            });
+            ownerThread.Start();
+            ownerThread.Join();
+
+            using var recovered = new Suryacast.Core.App.SingleInstanceCoordinator(key);
+            Assert.True(recovered.IsPrimaryInstance);
+            GC.KeepAlive(leaked);
+            leaked?.Dispose();
+        }
     }
 }
