@@ -1,0 +1,102 @@
+name: Build and Publish VoidCast Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag version (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Android APK & Windows x64 Package
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          $ver = $tag.TrimStart("v")
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Test and build Android Companion APK
+        working-directory: android
+        run: .\gradlew.bat testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Run Windows Core unit tests
+        run: dotnet test windows/tests/Suryacast.Core.Tests/Suryacast.Core.Tests.csproj -c Release
+
+      - name: Download FFmpeg 7.1 native DLLs & Android Platform-Tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "windows\native", "tools\platform-tools", "stage_win", "release_assets" | Out-Null
+
+          $ffmpegZip = "$env:RUNNER_TEMP\ffmpeg-shared.zip"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip" -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath "$env:RUNNER_TEMP\ffmpeg" -Force
+          Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter "*.dll" | Copy-Item -Destination "windows\native" -Force
+
+          $ptZip = "$env:RUNNER_TEMP\platform-tools.zip"
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip
+          Expand-Archive -Path $ptZip -DestinationPath "$env:RUNNER_TEMP\pt" -Force
+          foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")) {
+            Copy-Item "$env:RUNNER_TEMP\pt\platform-tools\$f" -Destination "tools\platform-tools\$f" -Force
+          }
+
+      - name: Publish self-contained Windows x64 app & package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+
+          dotnet publish windows/src/Suryacast.App/Suryacast.App.csproj -c Release -r win-x64 --self-contained true -o stage_win
+          Remove-Item "stage_win\*.pdb" -Force -ErrorAction SilentlyContinue
+
+          Copy-Item "tools\platform-tools\*" -Destination "stage_win" -Force
+          $apkSource = "android\app\build\outputs\apk\debug\app-debug.apk"
+          Copy-Item $apkSource -Destination "stage_win\app-debug.apk" -Force
+
+          $apkOut = "release_assets\VoidCast-Android-v$ver.apk"
+          $winZip = "release_assets\VoidCast-Windows-x64-v$ver.zip"
+          Copy-Item $apkSource -Destination $apkOut -Force
+          Compress-Archive -Path "stage_win\*" -DestinationPath $winZip -Force
+
+          Get-ChildItem "release_assets" -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path "release_assets\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: VoidCast ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release_assets/*

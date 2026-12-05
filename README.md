@@ -2,6 +2,8 @@
 
 **Low-latency Android-to-Windows screen mirroring & internal audio capture for gaming and OBS Studio.**
 
+> **Downloads:** Pre-packaged Windows (`VoidCast-Windows-x64-v*.zip`) and Android (`VoidCast-Android-v*.apk`) builds are published on the [GitHub Releases](https://github.com/SuryAcodes712/VoidCast/releases) page.
+
 ---
 
 ## Features
